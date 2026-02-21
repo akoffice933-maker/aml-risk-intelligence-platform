@@ -1,0 +1,188 @@
+# ============================================
+# Traefik Dynamic Configuration - Middlewares
+# Security headers, rate limiting, authentication
+# ============================================
+
+http:
+  middlewares:
+    # ==========================================
+    # Security Headers
+    # ==========================================
+    security-headers:
+      headers:
+        # HSTS
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        stsPreload: true
+        forceSTSHeader: true
+        
+        # Security Headers
+        frameDeny: true
+        contentTypeNosniff: true
+        browserXssFilter: true
+        referrerPolicy: "strict-origin-when-cross-origin"
+        permissionsPolicy: "geolocation=(), microphone=(), camera=()"
+        
+        # Custom Headers
+        customResponseHeaders:
+          X-Powered-By: "AML-Platform"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          X-XSS-Protection: "1; mode=block"
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains; preload"
+          Content-Security-Policy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'"
+    
+    # ==========================================
+    # Rate Limiting
+    # ==========================================
+    rate-limit:
+      rateLimit:
+        average: 100  # requests per period
+        period: 1m
+        burst: 200
+        sourceCriterion:
+          ipStrategy:
+            depth: 1
+            excludedIPs:
+              - 127.0.0.1
+              - 172.20.0.0/16
+    
+    # API Rate Limiting (более строгий)
+    api-rate-limit:
+      rateLimit:
+        average: 50
+        period: 1m
+        burst: 100
+    
+    # Webhook Rate Limiting (более мягкий)
+    webhook-rate-limit:
+      rateLimit:
+        average: 1000
+        period: 1m
+        burst: 2000
+    
+    # ==========================================
+    # Basic Authentication
+    # ==========================================
+    basic-auth:
+      basicAuth:
+        users:
+          - "admin:$apr1$H6uskkkW$IgXLP6ewTrSuBkTrqE8wj/"  # admin:admin (CHANGE IN PRODUCTION!)
+        realm: "AML Platform"
+        removeHeader: false
+    
+    # ==========================================
+    # IP Whitelist
+    # ==========================================
+    ip-whitelist:
+      ipWhiteList:
+        sourceRange:
+          - 127.0.0.1/32
+          - 172.20.0.0/16
+          # - "YOUR_OFFICE_IP/32"
+    
+    # ==========================================
+    # Compression
+    # ==========================================
+    compression:
+      compress:
+        excludedContentTypes:
+          - text/event-stream
+        minResponseBodyBytes: 1024
+    
+    # ==========================================
+    # Retry
+    # ==========================================
+    retry:
+      retry:
+        attempts: 3
+        initialInterval: 100ms
+    
+    # ==========================================
+    # Circuit Breaker
+    # ==========================================
+    circuit-breaker:
+      circuitBreaker:
+        expression: "NetworkErrorRatio() > 0.3 || ResponseCodeRatio(500, 600, 0, 600) > 0.3"
+        checkPeriod: 10s
+        fallbackDuration: 30s
+        recoveryDuration: 30s
+    
+    # ==========================================
+    # Redirects
+    # ==========================================
+    https-redirect:
+      redirectScheme:
+        scheme: https
+        permanent: true
+    
+    # ==========================================
+    # Strip Prefix
+    # ==========================================
+    strip-api-prefix:
+      stripPrefix:
+        prefixes:
+          - /api/v1
+        forceSlash: false
+    
+    # ==========================================
+    # Add Prefix
+    # ==========================================
+    add-context-path:
+      addPrefix:
+        prefix: /api
+    
+    # ==========================================
+    # Custom Error Pages
+    # ==========================================
+    error-pages:
+      errors:
+        status:
+          - "400-599"
+        service: error-service
+        query: /{status}.html
+    
+    # ==========================================
+    # CORS
+    # ==========================================
+    cors:
+      headers:
+        accessControlAllowMethods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+        accessControlAllowOriginList:
+          - "https://aml.yourdomain.com"
+          - "http://localhost:3000"
+        accessControlAllowHeaders:
+          - "*"
+        accessControlExposeHeaders:
+          - "*"
+        accessControlAllowCredentials: true
+        accessControlMaxAge: 3600
+        addVaryHeader: true
+    
+    # ==========================================
+    # Custom Headers
+    # ==========================================
+    api-headers:
+      headers:
+        customRequestHeaders:
+          X-API-Version: "v1"
+          X-Platform: "AML-Risk-Intelligence"
+        customResponseHeaders:
+          X-Response-Time: "{{.ProcessingTime}}"
+
+# ============================================
+# TCP Middlewares (если нужно)
+# ============================================
+tcp:
+  middlewares:
+    # IP Whitelist для TCP
+    tcp-ip-whitelist:
+      ipWhiteList:
+        sourceRange:
+          - 127.0.0.1/32
+          - 172.20.0.0/16

@@ -1,0 +1,365 @@
+# ============================================
+# AML Platform Alert Rules
+# Prometheus Alerting Configuration
+# ============================================
+
+groups:
+  # ==========================================
+  # Critical System Alerts
+  # ==========================================
+  - name: system_critical
+    interval: 30s
+    rules:
+      # Service Down
+      - alert: ServiceDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: system
+        annotations:
+          summary: "Service {{ $labels.service }} is down"
+          description: "Service {{ $labels.service }} on instance {{ $labels.instance }} has been down for more than 5 minutes."
+          runbook_url: "https://docs.aml-platform.com/alerts/service-down"
+      
+      # High CPU Usage
+      - alert: HighCPUUsage
+        expr: 100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+        for: 10m
+        labels:
+          severity: warning
+          component: system
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU usage is above 80% (current: {{ $value | humanize }}%)"
+      
+      # Critical CPU Usage
+      - alert: CriticalCPUUsage
+        expr: 100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 95
+        for: 5m
+        labels:
+          severity: critical
+          component: system
+        annotations:
+          summary: "CRITICAL: CPU usage on {{ $labels.instance }}"
+          description: "CPU usage is critically high: {{ $value | humanize }}%"
+      
+      # High Memory Usage
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 10m
+        labels:
+          severity: warning
+          component: system
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+          description: "Memory usage is above 85% (current: {{ $value | humanize }}%)"
+      
+      # Critical Memory Usage
+      - alert: CriticalMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 95
+        for: 5m
+        labels:
+          severity: critical
+          component: system
+        annotations:
+          summary: "CRITICAL: Memory usage on {{ $labels.instance }}"
+          description: "Memory usage is critically high: {{ $value | humanize }}%"
+      
+      # Disk Space Low
+      - alert: DiskSpaceLow
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs"}) * 100 < 20
+        for: 10m
+        labels:
+          severity: warning
+          component: system
+        annotations:
+          summary: "Low disk space on {{ $labels.instance }}"
+          description: "Disk {{ $labels.mountpoint }} has less than 20% free space ({{ $value | humanize }}%)"
+      
+      # Disk Space Critical
+      - alert: DiskSpaceCritical
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs"}) * 100 < 10
+        for: 5m
+        labels:
+          severity: critical
+          component: system
+        annotations:
+          summary: "CRITICAL: Disk space on {{ $labels.instance }}"
+          description: "Disk {{ $labels.mountpoint }} has less than 10% free space ({{ $value | humanize }}%)"
+
+  # ==========================================
+  # PostgreSQL Alerts
+  # ==========================================
+  - name: postgresql
+    interval: 30s
+    rules:
+      # PostgreSQL Down
+      - alert: PostgreSQLDown
+        expr: pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: database
+        annotations:
+          summary: "PostgreSQL is down"
+          description: "PostgreSQL instance {{ $labels.instance }} is down"
+      
+      # Too Many Connections
+      - alert: PostgreSQLTooManyConnections
+        expr: (sum by (instance) (pg_stat_database_numbackends) / pg_settings_max_connections * 100) > 80
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "PostgreSQL has too many connections"
+          description: "PostgreSQL has {{ $value | humanize }}% of max connections in use"
+      
+      # Deadlocks
+      - alert: PostgreSQLDeadlocks
+        expr: rate(pg_stat_database_deadlocks[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "PostgreSQL deadlocks detected"
+          description: "Database {{ $labels.datname }} has {{ $value | humanize }} deadlocks per second"
+      
+      # Replication Lag
+      - alert: PostgreSQLReplicationLag
+        expr: pg_replication_lag > 300
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "PostgreSQL replication lag"
+          description: "Replication lag is {{ $value | humanize }} seconds"
+      
+      # Slow Queries
+      - alert: PostgreSQLSlowQueries
+        expr: rate(pg_stat_activity_max_tx_duration[5m]) > 300
+        for: 10m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "PostgreSQL has slow queries"
+          description: "Queries are taking more than 5 minutes to execute"
+
+  # ==========================================
+  # Redis Alerts
+  # ==========================================
+  - name: redis
+    interval: 30s
+    rules:
+      # Redis Down
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: cache
+        annotations:
+          summary: "Redis is down"
+          description: "Redis instance {{ $labels.instance }} is down"
+      
+      # High Memory Usage
+      - alert: RedisHighMemoryUsage
+        expr: (redis_memory_used_bytes / redis_memory_max_bytes) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+          component: cache
+        annotations:
+          summary: "Redis memory usage is high"
+          description: "Redis is using {{ $value | humanize }}% of allocated memory"
+      
+      # Evictions
+      - alert: RedisEvictions
+        expr: rate(redis_evicted_keys_total[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+          component: cache
+        annotations:
+          summary: "Redis is evicting keys"
+          description: "Redis is evicting {{ $value | humanize }} keys per second"
+      
+      # Connection Rejections
+      - alert: RedisRejectedConnections
+        expr: rate(redis_rejected_connections_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: cache
+        annotations:
+          summary: "Redis is rejecting connections"
+          description: "Redis rejected {{ $value | humanize }} connections in the last 5 minutes"
+
+  # ==========================================
+  # n8n Alerts
+  # ==========================================
+  - name: n8n
+    interval: 30s
+    rules:
+      # n8n Down
+      - alert: N8NDown
+        expr: up{service="n8n"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: orchestrator
+        annotations:
+          summary: "n8n is down"
+          description: "n8n orchestrator is not responding"
+      
+      # High Error Rate
+      - alert: N8NHighErrorRate
+        expr: rate(n8n_executions_failed_total[5m]) / rate(n8n_executions_total[5m]) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: orchestrator
+        annotations:
+          summary: "n8n has high error rate"
+          description: "n8n error rate is {{ $value | humanizePercentage }}"
+      
+      # Slow Executions
+      - alert: N8NSlowExecutions
+        expr: histogram_quantile(0.95, rate(n8n_execution_duration_seconds_bucket[5m])) > 10
+        for: 10m
+        labels:
+          severity: warning
+          component: orchestrator
+        annotations:
+          summary: "n8n workflows are slow"
+          description: "95th percentile execution time is {{ $value | humanizeDuration }}"
+      
+      # Queue Backlog
+      - alert: N8NQueueBacklog
+        expr: n8n_queue_waiting_count > 100
+        for: 10m
+        labels:
+          severity: warning
+          component: orchestrator
+        annotations:
+          summary: "n8n has queue backlog"
+          description: "n8n has {{ $value | humanize }} workflows waiting in queue"
+
+  # ==========================================
+  # AML Business Logic Alerts
+  # ==========================================
+  - name: aml_business
+    interval: 30s
+    rules:
+      # High Risk Transactions Spike
+      - alert: HighRiskTransactionSpike
+        expr: rate(aml_transactions_high_risk_total[5m]) > 10
+        for: 10m
+        labels:
+          severity: warning
+          component: aml
+          business_impact: high
+        annotations:
+          summary: "Spike in high-risk transactions"
+          description: "Detecting {{ $value | humanize }} high-risk transactions per second"
+      
+      # AML Check Failures
+      - alert: AMLCheckFailures
+        expr: rate(aml_checks_failed_total[5m]) > 1
+        for: 5m
+        labels:
+          severity: critical
+          component: aml
+          business_impact: critical
+        annotations:
+          summary: "AML checks are failing"
+          description: "{{ $value | humanize }} AML checks failing per second"
+      
+      # Blacklist Out of Date
+      - alert: BlacklistOutOfDate
+        expr: time() - aml_blacklist_last_update_timestamp > 7200
+        for: 5m
+        labels:
+          severity: warning
+          component: aml
+        annotations:
+          summary: "Blacklist data is outdated"
+          description: "Blacklist hasn't been updated for {{ $value | humanizeDuration }}"
+      
+      # High Volume of Blocked Transactions
+      - alert: HighBlockedTransactionsVolume
+        expr: rate(aml_transactions_blocked_total[5m]) > 5
+        for: 10m
+        labels:
+          severity: info
+          component: aml
+          business_impact: medium
+        annotations:
+          summary: "High volume of blocked transactions"
+          description: "Blocking {{ $value | humanize }} transactions per second"
+      
+      # Manual Review Queue Growing
+      - alert: ManualReviewQueueGrowing
+        expr: aml_manual_review_queue_size > 50
+        for: 30m
+        labels:
+          severity: warning
+          component: aml
+          business_impact: medium
+        annotations:
+          summary: "Manual review queue is growing"
+          description: "{{ $value | humanize }} transactions waiting for manual review"
+      
+      # Slow AML Response Time
+      - alert: SlowAMLResponseTime
+        expr: histogram_quantile(0.95, rate(aml_check_duration_seconds_bucket[5m])) > 2
+        for: 10m
+        labels:
+          severity: warning
+          component: aml
+        annotations:
+          summary: "AML checks are slow"
+          description: "95th percentile AML check time is {{ $value | humanizeDuration }}"
+
+  # ==========================================
+  # Traefik Alerts
+  # ==========================================
+  - name: traefik
+    interval: 30s
+    rules:
+      # Traefik Down
+      - alert: TraefikDown
+        expr: up{service="traefik"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: proxy
+        annotations:
+          summary: "Traefik is down"
+          description: "Traefik reverse proxy is not responding"
+      
+      # High Request Rate
+      - alert: TraefikHighRequestRate
+        expr: rate(traefik_entrypoint_requests_total[5m]) > 1000
+        for: 5m
+        labels:
+          severity: info
+          component: proxy
+        annotations:
+          summary: "Traefik handling high request rate"
+          description: "Traefik is handling {{ $value | humanize }} requests per second"
+      
+      # High Error Rate
+      - alert: TraefikHighErrorRate
+        expr: rate(traefik_entrypoint_requests_total{code=~"5.."}[5m]) / rate(traefik_entrypoint_requests_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: proxy
+        annotations:
+          summary: "Traefik has high error rate"
+          description: "Traefik 5xx error rate is {{ $value | humanizePercentage }}"

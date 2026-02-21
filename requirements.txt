@@ -1,0 +1,32 @@
+# AML Risk Intelligence Platform - Python Dependencies
+
+# HTTP Client для TronGrid API
+aiohttp>=3.9.0
+
+# PostgreSQL драйвер
+psycopg2-binary>=2.9.9
+
+# Telegram Bot
+python-telegram-bot>=22.6.0
+
+# TronGrid API Integration
+# (aiohttp уже добавлен выше)
+
+# HTTP requests (синхронные)
+requests>=2.31.0
+
+# Утилиты для работы с данными
+python-dotenv>=1.0.0
+
+# Логирование
+# (встроено в Python 3.7+)
+
+# Опциональные зависимости для расширенного анализа
+networkx>=3.2  # Для графового анализа транзакций
+pandas>=2.1.0  # Для анализа данных
+reportlab>=4.0.0  # Для генерации PDF отчетов (опционально)
+# python-louvain>=0.16  # Для community detection в графах
+
+# HTTP API для интеграции с P2Pspb_bot и сайтом
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0

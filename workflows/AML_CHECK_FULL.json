@@ -1,0 +1,270 @@
+{
+  "name": "AML Transaction Check (Full: Darknet + Exchange Freeze)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aml-check",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "position": [240, 400],
+      "webhookId": "aml-check-full"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Валидация входных данных\nconst input = $input.item.json;\n\nconst required = ['transaction_id', 'wallet_address', 'amount', 'currency'];\nconst missing = required.filter(field => !input[field]);\n\nif (missing.length > 0) {\n  throw new Error(`Missing fields: ${missing.join(', ')}`);\n}\n\nconst network = input.network || 'ethereum';\nconst currency = input.currency.toUpperCase();\n\nreturn {\n  json: {\n    ...input,\n    network: network,\n    currency: currency,\n    validated_at: new Date().toISOString(),\n    is_trc20: (network === 'TRC-20' || network === 'tron') && currency === 'USDT'\n  }\n};"
+      },
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "position": [460, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  da.address,\n  da.category,\n  da.subcategory,\n  da.risk_level,\n  da.risk_score,\n  da.source,\n  da.description,\n  da.law_enforcement_case,\n  TRUE as is_darknet_direct\nFROM aml.darknet_addresses da\nWHERE da.address = '{{ $json.wallet_address }}'\n  AND (da.network = '{{ $json.network }}' OR da.network = 'all')\n  AND da.is_active = TRUE\nORDER BY da.risk_score DESC\nLIMIT 1;"
+      },
+      "name": "Check Darknet Direct",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [680, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  address,\n  source,\n  category,\n  severity,\n  reason,\n  100 as risk_score\nFROM aml.blacklist\nWHERE address = '{{ $json.wallet_address }}'\n  AND is_active = TRUE\nLIMIT 1;"
+      },
+      "name": "Check Blacklist",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [680, 350]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  to_address as target_address,\n  hops,\n  connection_type,\n  risk_contribution,\n  array_to_string(path, ' → ') as connection_path\nFROM aml.darknet_connections\nWHERE from_address = '{{ $json.wallet_address }}'\n  AND hops <= 3\nORDER BY hops ASC, risk_contribution DESC\nLIMIT 5;"
+      },
+      "name": "Check Indirect Connections",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [680, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH recent AS (\n  SELECT \n    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') as tx_1h,\n    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') as tx_24h,\n    SUM(amount) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') as vol_24h,\n    COUNT(*) FILTER (WHERE amount < 500 AND created_at > NOW() - INTERVAL '24 hours') as small_tx\n  FROM aml.transaction_log\n  WHERE from_address = '{{ $json.wallet_address }}'\n)\nSELECT * FROM recent;"
+      },
+      "name": "Velocity Check",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [680, 650]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  address,\n  EXTRACT(DAY FROM NOW() - first_seen_at) as wallet_age_days,\n  total_transactions,\n  total_volume,\n  is_whitelisted,\n  risk_score,\n  labels\nFROM aml.wallets\nWHERE address = '{{ $json.wallet_address }}'\nLIMIT 1;"
+      },
+      "name": "Wallet Profile",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [680, 800]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// COMPREHENSIVE RISK CALCULATION\n// ============================================\n\nconst input = $input.item.json;\n\n// Получение результатов всех проверок\nconst darknet_direct = $('Check Darknet Direct').all()[0]?.json || {};\nconst blacklist = $('Check Blacklist').all()[0]?.json || {};\nconst darknet_indirect = $('Check Indirect Connections').all();\nconst velocity = $('Velocity Check').all()[0]?.json || {};\nconst wallet = $('Wallet Profile').all()[0]?.json || {};\n\nlet risk_score = 0;\nconst explanation = [];\nconst triggered_rules = [];\nconst evidence = {};\n\n// ============================================\n// PRIORITY 1: DARKNET DIRECT (AUTO BLOCK)\n// ============================================\n\nif (darknet_direct.is_darknet_direct) {\n  risk_score = 100;\n  explanation.push(`⛔ DARKNET DETECTED: ${darknet_direct.category} - ${darknet_direct.subcategory}`);\n  explanation.push(`Source: ${darknet_direct.source}`);\n  if (darknet_direct.law_enforcement_case) {\n    explanation.push(`Case #: ${darknet_direct.law_enforcement_case}`);\n  }\n  triggered_rules.push('DARKNET_DIRECT');\n  evidence.darknet_match = true;\n  evidence.darknet_category = darknet_direct.category;\n  evidence.darknet_source = darknet_direct.source;\n  \n  return {\n    json: {\n      ...input,\n      risk_score: 100,\n      risk_level: 'CRITICAL',\n      decision: 'BLOCK',\n      explanation: explanation,\n      triggered_rules: triggered_rules,\n      evidence: evidence,\n      darknet_flag: true,\n      darknet_category: darknet_direct.category,\n      darknet_risk_score: 100,\n      darknet_evidence: evidence,\n      requires_sar: true,\n      law_enforcement_notification: true,\n      processing_time_ms: new Date() - new Date(input.validated_at)\n    }\n  };\n}\n\n// OFAC/Blacklist (також AUTO BLOCK)\nif (blacklist.address) {\n  risk_score = 100;\n  explanation.push(`⛔ BLACKLIST: ${blacklist.source} - ${blacklist.reason}`);\n  triggered_rules.push('BLACKLIST_MATCH');\n  triggered_rules.push('OFAC_SANCTION');\n  evidence.blacklist_match = true;\n  \n  return {\n    json: {\n      ...input,\n      risk_score: 100,\n      risk_level: 'CRITICAL',\n      decision: 'BLOCK',\n      explanation: explanation,\n      triggered_rules: triggered_rules,\n      evidence: evidence,\n      processing_time_ms: new Date() - new Date(input.validated_at)\n    }\n  };\n}\n\n// Whitelist bypass\nif (wallet.is_whitelisted) {\n  return {\n    json: {\n      ...input,\n      risk_score: 0,\n      risk_level: 'VERY_LOW',\n      decision: 'APPROVE',\n      explanation: ['✅ Whitelisted wallet'],\n      triggered_rules: ['WHITELIST'],\n      processing_time_ms: new Date() - new Date(input.validated_at)\n    }\n  };\n}\n\n// ============================================\n// PRIORITY 2: INDIRECT DARKNET CONNECTIONS\n// ============================================\n\nif (darknet_indirect && darknet_indirect.length > 0) {\n  let total_indirect_risk = 0;\n  \n  for (const conn of darknet_indirect) {\n    const conn_data = conn.json;\n    total_indirect_risk += conn_data.risk_contribution || 0;\n    \n    explanation.push(`⚠️ DARKNET CONNECTION: ${conn_data.hops} hops to ${conn_data.target_category}`);\n    triggered_rules.push(`DARKNET_INDIRECT_${conn_data.hops}HOP`);\n  }\n  \n  risk_score += total_indirect_risk;\n  evidence.darknet_indirect = true;\n  evidence.darknet_connections = darknet_indirect.map(c => c.json);\n}\n\n// ============================================\n// VELOCITY & AMOUNT CHECKS\n// ============================================\n\n// TRC-20 enhanced\nif (input.is_trc20) {\n  if (velocity.tx_1h > 20) {\n    risk_score += 60;\n    explanation.push(`🚨 TRC-20 VELOCITY: ${velocity.tx_1h} tx/hour`);\n    triggered_rules.push('TRC20_VELOCITY_EXTREME');\n  }\n  \n  if (input.amount >= 5000 && input.amount % 1000 === 0) {\n    risk_score += 50;\n    explanation.push(`⚠️ ROUND AMOUNT: $${input.amount.toLocaleString()}`);\n    triggered_rules.push('TRC20_ROUND_AMOUNT');\n  }\n  \n  if (wallet.wallet_age_days < 7 && input.amount > 3000) {\n    risk_score += 55;\n    explanation.push(`⚠️ NEW + HIGH: ${wallet.wallet_age_days}d, $${input.amount}`);\n    triggered_rules.push('TRC20_NEW_HIGH');\n  }\n}\n\n// Standard velocity\nif (velocity.tx_1h > 50) {\n  risk_score += 40;\n  explanation.push(`⚠️ High velocity: ${velocity.tx_1h} tx/h`);\n  triggered_rules.push('VELOCITY_HIGH');\n}\n\n// Smurfing\nif (velocity.small_tx > 20) {\n  risk_score += 35;\n  explanation.push(`🔍 Smurfing: ${velocity.small_tx} small tx`);\n  triggered_rules.push('SMURFING');\n}\n\n// High amount\nif (input.amount > 10000) {\n  risk_score += 30;\n  explanation.push(`💰 High amount: $${input.amount.toLocaleString()}`);\n  triggered_rules.push('HIGH_AMOUNT');\n}\n\n// Fresh wallet\nif (wallet.wallet_age_days && wallet.wallet_age_days < 7) {\n  risk_score += 20;\n  explanation.push(`ℹ️ Fresh wallet: ${wallet.wallet_age_days}d`);\n  triggered_rules.push('FRESH_WALLET');\n}\n\n// ============================================\n// DECISION MATRIX\n// ============================================\n\nlet decision, risk_level;\n\nif (risk_score >= 80) {\n  decision = 'BLOCK';\n  risk_level = 'CRITICAL';\n} else if (risk_score >= 60) {\n  decision = 'MANUAL_REVIEW';\n  risk_level = 'HIGH';\n} else if (risk_score >= 30) {\n  decision = 'FLAG';\n  risk_level = 'MEDIUM';\n} else if (risk_score >= 15) {\n  decision = 'APPROVE';\n  risk_level = 'LOW';\n} else {\n  decision = 'APPROVE';\n  risk_level = 'VERY_LOW';\n}\n\nif (explanation.length === 0) {\n  explanation.push('✅ No risk factors detected');\n}\n\nexplanation.unshift(`Risk Score: ${risk_score}/100`);\nexplanation.unshift(`Risk Level: ${risk_level}`);\n\n// Recommendations\nconst recommendations = [];\nif (decision === 'BLOCK') {\n  recommendations.push('Reject transaction immediately');\n  recommendations.push('Add to internal blacklist');\n  if (evidence.darknet_match) {\n    recommendations.push('⚠️ CONSIDER LAW ENFORCEMENT NOTIFICATION');\n  }\n} else if (decision === 'MANUAL_REVIEW') {\n  recommendations.push('Hold for manual compliance review');\n  recommendations.push('Request additional KYC documentation');\n} else if (decision === 'FLAG') {\n  recommendations.push('Monitor closely for 30 days');\n  recommendations.push('Track subsequent activity');\n} else {\n  recommendations.push('Approve transaction');\n}\n\nreturn {\n  json: {\n    transaction_id: input.transaction_id,\n    wallet_address: input.wallet_address,\n    amount: input.amount,\n    currency: input.currency,\n    network: input.network,\n    is_trc20: input.is_trc20,\n    \n    risk_score: risk_score,\n    risk_level: risk_level,\n    decision: decision,\n    \n    explanation: explanation,\n    triggered_rules: triggered_rules,\n    recommendations: recommendations,\n    evidence: evidence,\n    \n    // Darknet specific\n    darknet_flag: evidence.darknet_match || evidence.darknet_indirect || false,\n    darknet_category: darknet_direct.category || null,\n    darknet_risk_score: darknet_direct.risk_score || 0,\n    \n    // Compliance\n    requires_sar: evidence.darknet_match || false,\n    law_enforcement_notification: (evidence.darknet_match && darknet_direct.risk_level === 'CRITICAL'),\n    \n    processing_time_ms: new Date() - new Date(input.validated_at),\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "name": "Calculate Risk Score",
+      "type": "n8n-nodes-base.code",
+      "position": [1000, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- ============================================\n-- EXCHANGE FREEZE PROBABILITY CALCULATION\n-- ============================================\nSELECT * FROM aml.calculate_freeze_probability(\n  {{ $json.risk_score }},\n  {{ $json.darknet_flag }},\n  {{ $json.triggered_rules && $json.triggered_rules.some(r => r.includes('MIXER')) }},\n  {{ $json.triggered_rules && $json.triggered_rules.includes('OFAC_SANCTION') }},\n  {{ $json.triggered_rules && $json.triggered_rules.some(r => r.includes('VELOCITY')) }}\n);"
+      },
+      "name": "Get Exchange Freeze Risk",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [1220, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// PROCESS EXCHANGE FREEZE RISK\n// ============================================\n\nconst input = $input.first().json;\nconst freeze_data = $input.all().map(i => i.json);\n\n// Группировка по tier\nconst by_tier = {\n  tier1: freeze_data.filter(e => e.tier === 1),\n  tier2: freeze_data.filter(e => e.tier === 2),\n  tier3: freeze_data.filter(e => e.tier === 3)\n};\n\n// Средняя вероятность\nconst avg_freeze_prob = freeze_data.reduce((sum, e) => sum + e.freeze_probability, 0) / freeze_data.length;\n\n// Безопасные биржи (< 20% риск)\nconst safe_exchanges = freeze_data\n  .filter(e => e.freeze_probability < 20)\n  .map(e => e.exchange_name);\n\n// Опасные биржи (> 70%)\nconst high_risk_exchanges = freeze_data\n  .filter(e => e.freeze_probability > 70)\n  .map(e => e.exchange_name);\n\n// Формирование предупреждения\nlet warning_message = '';\nlet warning_level = 'NONE';\n\nconst is_ofac = input.triggered_rules && input.triggered_rules.includes('OFAC_SANCTION');\n\nif (is_ofac || avg_freeze_prob >= 90) {\n  warning_level = 'CRITICAL';\n  warning_message = `⛔⛔⛔ КРИТИЧЕСКОЕ ПРЕДУПРЕЖДЕНИЕ ⛔⛔⛔\\n\\n${is_ofac ? 'Ваш адрес в санкционном списке OFAC!\\n\\n' : ''}🚨 Блокировка на ВСЕХ биржах: ${avg_freeze_prob.toFixed(0)}%\\n\\n❌ НЕ отправляйте средства на биржу!\\n❌ Средства будут КОНФИСКОВАНЫ${is_ofac ? '\\n⚠️ Обратитесь к юристу НЕМЕДЛЕННО!' : ''}`;\n} else if (avg_freeze_prob >= 60) {\n  warning_level = 'HIGH';\n  warning_message = `⚠️ ВЫСОКИЙ РИСК блокировки!\\n\\nТier 1 (строгие):\\n${by_tier.tier1.slice(0,3).map(e => `- ${e.exchange_name}: ${e.freeze_probability.toFixed(0)}%`).join('\\n')}\\n\\nТier 2 (умеренные):\\n${by_tier.tier2.slice(0,3).map(e => `- ${e.exchange_name}: ${e.freeze_probability.toFixed(0)}%`).join('\\n')}\\n\\n⚠️ Рекомендация:\\n${safe_exchanges.length > 0 ? `✅ Безопасно: ${safe_exchanges.slice(0,3).join(', ')}` : '⚠️ Используйте tier 3 биржи'}\\n- Подготовьте документы о происхождении средств`;\n} else if (avg_freeze_prob >= 30) {\n  warning_level = 'MEDIUM';\n  warning_message = `⚠️ УМЕРЕННЫЙ РИСК блокировки\\n\\nВероятность на основных биржах:\\n${freeze_data.filter(e => e.freeze_probability > 15).slice(0,5).map(e => `- ${e.exchange_name}: ${e.freeze_probability.toFixed(0)}%`).join('\\n')}\\n\\n✅ Безопасные биржи: ${safe_exchanges.slice(0,5).join(', ')}\\n⚠️ Избегайте: ${high_risk_exchanges.length > 0 ? high_risk_exchanges.slice(0,2).join(', ') : 'нет'}`;\n} else if (avg_freeze_prob >= 10) {\n  warning_level = 'LOW';\n  warning_message = `ℹ️ НИЗКИЙ РИСК блокировки\\n\\nСредняя вероятность: ${avg_freeze_prob.toFixed(1)}%\\n\\n✅ Безопасно для большинства бирж\\nℹ️ Возможна стандартная KYC проверка на Coinbase/Kraken`;\n} else {\n  warning_level = 'NONE';\n  warning_message = `✅ БЕЗОПАСНО для вывода на биржи\\n\\nВероятность блокировки: <5% на всех биржах\\n\\nМожете использовать любую биржу без опасений.`;\n}\n\nreturn {\n  json: {\n    ...input,\n    \n    // Exchange freeze risk\n    exchange_freeze_risk: {\n      average_freeze_probability: avg_freeze_prob,\n      warning_level: warning_level,\n      warning_message: warning_message,\n      \n      by_tier: {\n        tier1_strict: by_tier.tier1.map(e => ({\n          exchange: e.exchange_name,\n          probability: e.freeze_probability,\n          recommendation: e.recommendation\n        })),\n        tier2_moderate: by_tier.tier2.map(e => ({\n          exchange: e.exchange_name,\n          probability: e.freeze_probability,\n          recommendation: e.recommendation\n        })),\n        tier3_liberal: by_tier.tier3.map(e => ({\n          exchange: e.exchange_name,\n          probability: e.freeze_probability,\n          recommendation: e.recommendation\n        }))\n      },\n      \n      safe_exchanges: safe_exchanges,\n      high_risk_exchanges: high_risk_exchanges,\n      highest_risk: high_risk_exchanges.length > 0 ? high_risk_exchanges[0] : null\n    },\n    \n    // Для сохранения в БД\n    avg_freeze_probability: avg_freeze_prob,\n    freeze_warning_level: warning_level\n  }\n};"
+      },
+      "name": "Process Exchange Risk",
+      "type": "n8n-nodes-base.code",
+      "position": [1440, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Save to WORM table\nINSERT INTO aml.transaction_log (\n  transaction_id,\n  from_address,\n  amount,\n  currency,\n  network,\n  aml_risk_score,\n  aml_risk_level,\n  aml_decision,\n  aml_triggered_rules,\n  aml_explanation,\n  darknet_flag,\n  darknet_category,\n  darknet_risk_score,\n  darknet_evidence,\n  exchange_freeze_risk,\n  avg_freeze_probability,\n  freeze_warning_level,\n  processing_time_ms\n) VALUES (\n  '{{ $json.transaction_id }}',\n  '{{ $json.wallet_address }}',\n  {{ $json.amount }},\n  '{{ $json.currency }}',\n  '{{ $json.network }}',\n  {{ $json.risk_score }},\n  '{{ $json.risk_level }}',\n  '{{ $json.decision }}',\n  ARRAY[{{ $json.triggered_rules?.map(r => `'${r}'`).join(',') || '' }}],\n  ARRAY[{{ $json.explanation?.map(e => `'${e.replace(/'/g, \"''\")}'`).join(',') || '' }}],\n  {{ $json.darknet_flag || false }},\n  {{ $json.darknet_category ? `'${$json.darknet_category}'` : 'NULL' }},\n  {{ $json.darknet_risk_score || 0 }},\n  '{{ JSON.stringify($json.evidence || {}) }}'::jsonb,\n  '{{ JSON.stringify($json.exchange_freeze_risk || {}) }}'::jsonb,\n  {{ $json.avg_freeze_probability || 0 }},\n  {{ $json.freeze_warning_level ? `'${$json.freeze_warning_level}'` : 'NULL' }},\n  {{ $json.processing_time_ms || 0 }}\n)\nRETURNING id, record_hash;"
+      },
+      "name": "Save to WORM",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [1660, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}"
+      },
+      "name": "Send Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [1880, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.risk_level }}",
+              "operation": "equals",
+              "value2": "CRITICAL"
+            },
+            {
+              "value1": "={{ $json.freeze_warning_level }}",
+              "operation": "equals",
+              "value2": "CRITICAL"
+            }
+          ]
+        },
+        "combineOperation": "any"
+      },
+      "name": "Is Critical Risk?",
+      "type": "n8n-nodes-base.if",
+      "position": [1660, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "options": {},
+        "bodyParametersJson": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CRITICAL_CHAT_ID || $env.TELEGRAM_ALERTS_CHAT_ID }}\",\n  \"text\": \"🚨 *CRITICAL AML ALERT*\\n\\n*Type:* {{ $json.darknet_flag ? '⚫ DARKNET' : ($json.freeze_warning_level === 'CRITICAL' ? '⛔ EXCHANGE FREEZE' : 'HIGH RISK') }}\\n*Transaction:* `{{ $json.transaction_id }}`\\n*Address:* `{{ $json.wallet_address }}`\\n*Network:* {{ $json.network }}\\n*Amount:* ${{ $json.amount }}\\n\\n*Risk Score:* {{ $json.risk_score }}/100\\n*Decision:* {{ $json.decision }}\\n\\n{{ $json.darknet_flag ? `*Darknet:* ${$json.darknet_category}\\n` : '' }}*Triggered Rules:*\\n{{ $json.triggered_rules.slice(0,5).map(r => '- ' + r).join('\\\\n') }}\\n\\n━━━━━━━━━━━━━━━━━━━\\n\\n⚠️ *ПРЕДУПРЕЖДЕНИЕ О БИРЖАХ:*\\n\\n{{ $json.exchange_freeze_risk.warning_message.split('\\\\n').slice(0,7).join('\\\\n') }}\\n\\n{{ $json.exchange_freeze_risk.safe_exchanges.length > 0 ? `✅ *Безопасные биржи:* ${$json.exchange_freeze_risk.safe_exchanges.slice(0,3).join(', ')}` : '' }}\\n\\n━━━━━━━━━━━━━━━━━━━\",\n  \"parse_mode\": \"Markdown\"\n}"
+      },
+      "name": "Send Critical Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1880, 500]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Validate Input", "type": "main", "index": 0 }]]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          { "node": "Check Darknet Direct", "type": "main", "index": 0 },
+          { "node": "Check Blacklist", "type": "main", "index": 0 },
+          { "node": "Check Indirect Connections", "type": "main", "index": 0 },
+          { "node": "Velocity Check", "type": "main", "index": 0 },
+          { "node": "Wallet Profile", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Check Darknet Direct": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Check Blacklist": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Check Indirect Connections": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Velocity Check": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Wallet Profile": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Calculate Risk Score": {
+      "main": [
+        [
+          { "node": "Get Exchange Freeze Risk", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Get Exchange Freeze Risk": {
+      "main": [[{ "node": "Process Exchange Risk", "type": "main", "index": 0 }]]
+    },
+    "Process Exchange Risk": {
+      "main": [
+        [
+          { "node": "Save to WORM", "type": "main", "index": 0 },
+          { "node": "Is Critical Risk?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Save to WORM": {
+      "main": [[{ "node": "Send Response", "type": "main", "index": 0 }]]
+    },
+    "Is Critical Risk?": {
+      "main": [
+        [{ "node": "Send Critical Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "id": "1",
+      "name": "AML"
+    },
+    {
+      "id": "2",
+      "name": "Darknet"
+    },
+    {
+      "id": "3",
+      "name": "Exchange Freeze"
+    },
+    {
+      "id": "4",
+      "name": "Production"
+    }
+  ]
+}

@@ -1,0 +1,406 @@
+# ============================================
+# Docker Compose - PRODUCTION с Docker Secrets
+# 
+# Использование: docker-compose -f docker-compose.prod.yml up -d
+# 
+# BEFORE RUNNING:
+# 1. Create Docker secrets:
+#    docker secret create db_password < secrets/db_password.txt
+#    docker secret create jwt_secret < secrets/jwt_secret.txt
+#    ... и так далее
+# 
+# 2. OR для Docker Swarm:
+#    docker swarm init
+#    docker secret create db_password - <<< "$(cat secrets/db_password.txt)"
+# ============================================
+
+version: '3.9'
+
+services:
+  # PostgreSQL - PRODUCTION с Docker Secrets
+  postgres:
+    image: postgres:17.2-alpine
+    container_name: aml-postgres-prod
+    restart: always
+    
+    environment:
+      # Use _FILE suffix для Docker Secrets
+      POSTGRES_DB: ${DB_NAME:-aml_platform_prod}
+      POSTGRES_USER: ${DB_USER:-aml_admin}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      
+      # Performance tuning
+      POSTGRES_MAX_CONNECTIONS: 200
+      POSTGRES_SHARED_BUFFERS: 4GB
+      POSTGRES_EFFECTIVE_CACHE_SIZE: 12GB
+      POSTGRES_WORK_MEM: 20MB
+      
+      PGTZ: Europe/Moscow
+    
+    # ✅ PRODUCTION: Используем Docker Secrets
+    secrets:
+      - db_password
+    
+    volumes:
+      - postgres_data_prod:/var/lib/postgresql/data
+      - ./backups:/backups
+    
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-aml_admin}"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # Redis - PRODUCTION с Docker Secrets
+  redis:
+    image: redis:7.4-alpine
+    container_name: aml-redis-prod
+    restart: always
+    
+    # ✅ PRODUCTION: Пароль из Docker Secret
+    command: >
+      redis-server
+      --requirepass-file /run/secrets/redis_password
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+      --appendfsync everysec
+      --loglevel warning
+    
+    secrets:
+      - redis_password
+    
+    volumes:
+      - redis_data_prod:/data
+    
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # n8n - PRODUCTION с Docker Secrets
+  n8n:
+    image: n8nio/n8n:2.4.6
+    container_name: aml-n8n-prod
+    restart: always
+    
+    environment:
+      # ✅ PRODUCTION: Используем Docker Secrets для чувствительных данных
+      N8N_JWT_SECRET_FILE: /run/secrets/jwt_secret
+      N8N_ENCRYPTION_KEY_FILE: /run/secrets/encryption_key
+      
+      # Regular env vars (not sensitive)
+      N8N_HOST: aml.yourdomain.com
+      N8N_PROTOCOL: https
+      N8N_PORT: 5678
+      N8N_METRICS: "true"
+      N8N_LOG_LEVEL: warn
+      
+      # Database connection
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${DB_NAME:-n8n}
+      DB_POSTGRESDB_USER: ${DB_USER:-aml_admin}
+      DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/db_password
+      
+      # Redis for queue
+      QUEUE_MODE_ACTIVE: "true"
+      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_PORT: 6379
+      QUEUE_BULL_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+    
+    secrets:
+      - jwt_secret
+      - encryption_key
+      - db_password
+      - redis_password
+    
+    volumes:
+      - n8n_data_prod:/home/node/.n8n
+      - ./workflows:/home/node/.n8n/workflows:ro
+    
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # Traefik - Reverse Proxy & SSL/TLS
+  traefik:
+    image: traefik:3.2
+    container_name: aml-traefik-prod
+    restart: always
+    
+    environment:
+      # Let's Encrypt
+      ACME_EMAIL: ${ACME_EMAIL:-admin@yourdomain.com}
+    
+    command:
+      # Global
+      - "--global.checkNewVersion=true"
+      - "--global.sendAnonymousUsage=false"
+      
+      # EntryPoints
+      - "--entryPoints.web.address=:80"
+      - "--entryPoints.websecure.address=:443"
+      - "--entryPoints.web.http.redirections.entryPoint.to=websecure"
+      - "--entryPoints.web.http.redirections.entryPoint.scheme=https"
+      
+      # Docker
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=aml-network-prod"
+      
+      # ACME / Let's Encrypt
+      - "--certificatesResolvers.letsencrypt.acme.email=${ACME_EMAIL:-admin@yourdomain.com}"
+      - "--certificatesResolvers.letsencrypt.acme.storage=/acme.json"
+      - "--certificatesResolvers.letsencrypt.acme.httpChallenge.entryPoint=web"
+      
+      # Logging
+      - "--log.level=WARN"
+    
+    ports:
+      - "80:80"
+      - "443:443"
+    
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./config/traefik/acme.json:/acme.json
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # Prometheus - Metrics Collection
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: aml-prometheus-prod
+    restart: always
+    
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data_prod:/prometheus
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # Grafana - Dashboards
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: aml-grafana-prod
+    restart: always
+    
+    environment:
+      # ✅ PRODUCTION: Admin password from secret
+      GF_SECURITY_ADMIN_PASSWORD_FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_SECRET_KEY_FILE: /run/secrets/grafana_secret_key
+      
+      # Security
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      
+      GF_SERVER_ROOT_URL: https://grafana.yourdomain.com
+      GF_INSTALL_PLUGINS: "grafana-piechart-panel"
+    
+    secrets:
+      - grafana_admin_password
+      - grafana_secret_key
+    
+    volumes:
+      - grafana_data_prod:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+  # AlertManager - Alert Routing
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: aml-alertmanager-prod
+    restart: always
+    
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    
+    volumes:
+      - ./config/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data_prod:/alertmanager
+    
+    networks:
+      - aml-network-prod
+    
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+
+# ============================================
+# VOLUMES
+# ============================================
+
+volumes:
+  postgres_data_prod:
+    driver: local
+  
+  redis_data_prod:
+    driver: local
+  
+  n8n_data_prod:
+    driver: local
+  
+  prometheus_data_prod:
+    driver: local
+  
+  grafana_data_prod:
+    driver: local
+  
+  alertmanager_data_prod:
+    driver: local
+
+# ============================================
+# NETWORKS
+# ============================================
+
+networks:
+  aml-network-prod:
+    driver: bridge
+
+# ============================================
+# SECRETS (Docker Secrets)
+# 
+# Управление secrets:
+# 
+# 1. Создание (Docker standalone):
+#    docker secret create db_password < secrets/db_password.txt
+# 
+# 2. Создание (Docker Swarm):
+#    docker swarm init
+#    docker secret create db_password - <<< "strongpassword123"
+# 
+# 3. Список:
+#    docker secret ls
+# 
+# 4. Удаление:
+#    docker secret rm db_password
+# 
+# ============================================
+
+secrets:
+  # Required
+  db_password:
+    external: true
+    description: "PostgreSQL admin password"
+  
+  redis_password:
+    external: true
+    description: "Redis password"
+  
+  jwt_secret:
+    external: true
+    description: "JWT signing secret (32+ chars, hex)"
+  
+  encryption_key:
+    external: true
+    description: "Data encryption key (48+ chars)"
+  
+  # n8n specific
+  encryption_key:
+    external: true
+    description: "n8n data encryption key"
+  
+  # Grafana specific
+  grafana_admin_password:
+    external: true
+    description: "Grafana admin password"
+  
+  grafana_secret_key:
+    external: true
+    description: "Grafana secret key for session encryption"
+
+# ============================================
+# USAGE NOTES
+# ============================================
+#
+# 1. First time setup:
+#
+#    # Stop existing containers
+#    docker-compose down
+#    
+#    # Create secrets
+#    ./scripts/create-docker-secrets.sh
+#    
+#    # Start production stack
+#    docker-compose -f docker-compose.prod.yml up -d
+#
+# 2. Verify services:
+#    docker-compose -f docker-compose.prod.yml ps
+#    docker-compose -f docker-compose.prod.yml logs -f
+#
+# 3. Rotate secrets:
+#    ./scripts/rotate-secrets.sh
+#
+# 4. Update secrets in Docker:
+#    # Re-create the secret
+#    docker secret rm db_password
+#    docker secret create db_password < secrets/db_password.txt
+#    
+#    # Recreate services using the secret
+#    docker-compose -f docker-compose.prod.yml up -d postgres
+#

@@ -1,0 +1,341 @@
+{
+  "name": "AML System Heartbeat",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  COUNT(*) as total_transactions,\n  COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '5 minutes') as last_5min,\n  COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') as last_hour,\n  COUNT(*) FILTER (WHERE aml_decision = 'BLOCK') as blocked,\n  COUNT(*) FILTER (WHERE is_suspicious = TRUE) as suspicious,\n  COUNT(*) FILTER (WHERE requires_manual_review = TRUE) as manual_review,\n  AVG(aml_risk_score) as avg_risk_score,\n  AVG(processing_time_ms) as avg_processing_time\nFROM aml.transaction_log\nWHERE created_at > NOW() - INTERVAL '24 hours' AND is_deleted = FALSE"
+      },
+      "id": "get-transaction-stats",
+      "name": "Transaction Statistics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [450, 200],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  COUNT(*) as total_blacklisted,\n  COUNT(*) FILTER (WHERE is_active = TRUE) as active_blacklisted,\n  MAX(updated_at) as last_blacklist_update\nFROM aml.blacklist"
+      },
+      "id": "get-blacklist-stats",
+      "name": "Blacklist Statistics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [450, 350],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  COUNT(*) as total_wallets,\n  COUNT(*) FILTER (WHERE is_blacklisted = TRUE) as blacklisted_wallets,\n  COUNT(*) FILTER (WHERE risk_score >= 80) as high_risk_wallets,\n  AVG(risk_score) as avg_wallet_risk\nFROM aml.wallets"
+      },
+      "id": "get-wallet-stats",
+      "name": "Wallet Statistics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [450, 500],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "http://postgres:5432",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "check-postgres",
+      "name": "Check PostgreSQL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [650, 200]
+    },
+    {
+      "parameters": {
+        "url": "http://redis:6379",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "check-redis",
+      "name": "Check Redis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [650, 350]
+    },
+    {
+      "parameters": {
+        "url": "http://prometheus:9090/-/healthy",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "check-prometheus",
+      "name": "Check Prometheus",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [650, 500]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Собираем все статистики\nconst txStats = $('Transaction Statistics').first().json;\nconst blStats = $('Blacklist Statistics').first().json;\nconst walletStats = $('Wallet Statistics').first().json;\n\n// Проверяем health checks\nconst pgHealth = $('Check PostgreSQL').item.json ? true : false;\nconst redisHealth = $('Check Redis').item.json ? true : false;\nconst promHealth = $('Check Prometheus').item.json ? true : false;\n\n// Определяем общий статус системы\nlet systemStatus = 'HEALTHY';\nlet alerts = [];\n\n// Проверка сервисов\nif (!pgHealth || !redisHealth || !promHealth) {\n  systemStatus = 'DEGRADED';\n  if (!pgHealth) alerts.push('PostgreSQL not responding');\n  if (!redisHealth) alerts.push('Redis not responding');\n  if (!promHealth) alerts.push('Prometheus not responding');\n}\n\n// Проверка blacklist актуальности\nconst lastBlUpdate = new Date(blStats.last_blacklist_update);\nconst hoursSinceUpdate = (Date.now() - lastBlUpdate.getTime()) / 1000 / 3600;\nif (hoursSinceUpdate > 2) {\n  alerts.push(`Blacklist not updated for ${hoursSinceUpdate.toFixed(1)} hours`);\n  if (systemStatus === 'HEALTHY') systemStatus = 'WARNING';\n}\n\n// Проверка нагрузки\nif (txStats.last_5min > 100) {\n  alerts.push(`High transaction volume: ${txStats.last_5min} in last 5 minutes`);\n}\n\n// Проверка производительности\nif (txStats.avg_processing_time > 1000) {\n  alerts.push(`Slow processing: avg ${txStats.avg_processing_time}ms`);\n  if (systemStatus === 'HEALTHY') systemStatus = 'WARNING';\n}\n\n// Формируем отчет\nconst report = {\n  timestamp: new Date().toISOString(),\n  system_status: systemStatus,\n  alerts: alerts,\n  \n  services: {\n    postgres: pgHealth ? 'UP' : 'DOWN',\n    redis: redisHealth ? 'UP' : 'DOWN',\n    prometheus: promHealth ? 'UP' : 'DOWN'\n  },\n  \n  transactions: {\n    total_24h: parseInt(txStats.total_transactions || 0),\n    last_hour: parseInt(txStats.last_hour || 0),\n    last_5min: parseInt(txStats.last_5min || 0),\n    blocked: parseInt(txStats.blocked || 0),\n    suspicious: parseInt(txStats.suspicious || 0),\n    manual_review: parseInt(txStats.manual_review || 0),\n    avg_risk_score: parseFloat(txStats.avg_risk_score || 0).toFixed(2),\n    avg_processing_ms: parseInt(txStats.avg_processing_time || 0)\n  },\n  \n  blacklist: {\n    total: parseInt(blStats.total_blacklisted || 0),\n    active: parseInt(blStats.active_blacklisted || 0),\n    last_update: blStats.last_blacklist_update,\n    hours_since_update: hoursSinceUpdate.toFixed(1)\n  },\n  \n  wallets: {\n    total: parseInt(walletStats.total_wallets || 0),\n    blacklisted: parseInt(walletStats.blacklisted_wallets || 0),\n    high_risk: parseInt(walletStats.high_risk_wallets || 0),\n    avg_risk_score: parseFloat(walletStats.avg_wallet_risk || 0).toFixed(2)\n  }\n};\n\nreturn [{ json: report }];"
+      },
+      "id": "compile-report",
+      "name": "Compile Health Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "aml.system_health_log",
+        "columns": "timestamp, system_status, services_status, transaction_stats, blacklist_stats, wallet_stats, alerts",
+        "additionalFields": {}
+      },
+      "id": "save-health-log",
+      "name": "Save Health Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.system_status }}",
+              "operation": "notEquals",
+              "value2": "HEALTHY"
+            }
+          ]
+        }
+      },
+      "id": "check-if-alert",
+      "name": "Need Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1050, 500]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const report = $input.first().json;\n\nlet emoji = '✅';\nif (report.system_status === 'WARNING') emoji = '⚠️';\nif (report.system_status === 'DEGRADED') emoji = '🔴';\nif (report.system_status === 'DOWN') emoji = '💀';\n\nlet message = `${emoji} *AML Platform Heartbeat*\\n`;\nmessage += `Status: *${report.system_status}*\\n\\n`;\n\nif (report.alerts.length > 0) {\n  message += `*Alerts:*\\n`;\n  report.alerts.forEach(alert => {\n    message += `• ${alert}\\n`;\n  });\n  message += '\\n';\n}\n\nmessage += `*Services:*\\n`;\nmessage += `PostgreSQL: ${report.services.postgres}\\n`;\nmessage += `Redis: ${report.services.redis}\\n`;\nmessage += `Prometheus: ${report.services.prometheus}\\n\\n`;\n\nmessage += `*Transactions (24h):*\\n`;\nmessage += `Total: ${report.transactions.total_24h}\\n`;\nmessage += `Last Hour: ${report.transactions.last_hour}\\n`;\nmessage += `Blocked: ${report.transactions.blocked}\\n`;\nmessage += `Avg Risk: ${report.transactions.avg_risk_score}\\n`;\nmessage += `Avg Time: ${report.transactions.avg_processing_ms}ms\\n\\n`;\n\nmessage += `*Blacklist:*\\n`;\nmessage += `Active: ${report.blacklist.active}\\n`;\nmessage += `Updated: ${report.blacklist.hours_since_update}h ago\\n\\n`;\n\nmessage += `_${new Date().toLocaleString()}_`;\n\nreturn [{ json: { message } }];"
+      },
+      "id": "format-alert",
+      "name": "Format Alert Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 500]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_ALERTS_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "send-alert",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1450, 500],
+      "credentials": {
+        "telegramApi": {
+          "name": "Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Transaction Statistics",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Blacklist Statistics",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Wallet Statistics",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check PostgreSQL",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check Redis",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check Prometheus",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transaction Statistics": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Blacklist Statistics": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wallet Statistics": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check PostgreSQL": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Redis": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Prometheus": {
+      "main": [
+        [
+          {
+            "node": "Compile Health Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compile Health Report": {
+      "main": [
+        [
+          {
+            "node": "Save Health Log",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Need Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need Alert?": {
+      "main": [
+        [
+          {
+            "node": "Format Alert Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Alert Message": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "AML",
+      "id": "aml-tag"
+    },
+    {
+      "name": "Monitoring",
+      "id": "monitoring-tag"
+    }
+  ]
+}

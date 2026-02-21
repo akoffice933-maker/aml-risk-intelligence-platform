@@ -1,0 +1,258 @@
+{
+  "name": "AML Transaction Check",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aml-check",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [250, 300],
+      "webhookId": "aml-check-webhook"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Извлекаем данные из webhook\nconst payload = $input.item.json.body;\n\n// Валидация входных данных\nconst required = ['transaction_id', 'wallet_address', 'amount', 'currency'];\nconst missing = required.filter(field => !payload[field]);\n\nif (missing.length > 0) {\n  throw new Error(`Missing required fields: ${missing.join(', ')}`);\n}\n\n// Нормализация данных\nreturn {\n  json: {\n    transaction_id: payload.transaction_id,\n    wallet_address: payload.wallet_address.toLowerCase(),\n    to_address: payload.to_address?.toLowerCase() || null,\n    amount: parseFloat(payload.amount),\n    currency: payload.currency.toUpperCase(),\n    network: payload.network || 'ethereum',\n    timestamp: payload.timestamp || new Date().toISOString(),\n    metadata: payload.metadata || {},\n    risk_score: 0,\n    risk_factors: [],\n    triggered_rules: []\n  }\n};"
+      },
+      "id": "validate-input",
+      "name": "Validate & Parse Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM aml.blacklist WHERE address = $1 AND network = $2 AND is_active = TRUE",
+        "additionalFields": {
+          "queryParameters": "={{ JSON.stringify([$json.wallet_address, $json.network]) }}"
+        }
+      },
+      "id": "check-blacklist",
+      "name": "Check Blacklist",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [650, 200],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*) as tx_count FROM aml.transaction_log WHERE from_address = $1 AND created_at > NOW() - INTERVAL '1 hour' AND is_deleted = FALSE",
+        "additionalFields": {
+          "queryParameters": "={{ JSON.stringify([$json.wallet_address]) }}"
+        }
+      },
+      "id": "velocity-check",
+      "name": "Velocity Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [650, 400],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Собираем данные из всех проверок\nconst input = $input.first().json;\nconst blacklist = $('Check Blacklist').all();\nconst velocity = $('Velocity Check').first().json;\n\nlet risk_score = input.risk_score || 0;\nlet risk_factors = [];\nlet triggered_rules = [];\n\n// 1. Проверка blacklist\nif (blacklist.length > 0) {\n  risk_score = 100;\n  risk_factors.push(\n    `Address found in blacklist: ${blacklist[0].json.source}`,\n    `Reason: ${blacklist[0].json.reason}`\n  );\n  triggered_rules.push('BLACKLIST_MATCH');\n}\n\n// 2. Velocity check\nconst tx_count = parseInt(velocity.tx_count || 0);\nif (tx_count > 10) {\n  risk_score += 40;\n  risk_factors.push(`High velocity: ${tx_count} transactions in last hour`);\n  triggered_rules.push('VELOCITY_HOUR_LIMIT');\n} else if (tx_count > 5) {\n  risk_score += 20;\n  risk_factors.push(`Moderate velocity: ${tx_count} transactions in last hour`);\n}\n\n// 3. Amount check\nif (input.amount > 10000) {\n  risk_score += 30;\n  risk_factors.push(`High amount transaction: ${input.amount} ${input.currency}`);\n  triggered_rules.push('HIGH_AMOUNT');\n} else if (input.amount > 5000) {\n  risk_score += 15;\n  risk_factors.push(`Moderate amount: ${input.amount} ${input.currency}`);\n}\n\n// Ограничиваем risk_score до 100\nrisk_score = Math.min(risk_score, 100);\n\n// Определяем risk_level и decision\nlet risk_level, decision;\nif (risk_score >= 80) {\n  risk_level = 'HIGH';\n  decision = 'BLOCK';\n} else if (risk_score >= 60) {\n  risk_level = 'MEDIUM';\n  decision = 'MANUAL_REVIEW';\n} else if (risk_score >= 30) {\n  risk_level = 'LOW';\n  decision = 'FLAG';\n} else {\n  risk_level = 'VERY_LOW';\n  decision = 'APPROVE';\n}\n\n// Формируем explanation\nconst explanation = [\n  `Risk Score: ${risk_score}/100`,\n  `Risk Level: ${risk_level}`,\n  ...risk_factors\n];\n\n// Рекомендации\nconst recommendations = [];\nif (decision === 'BLOCK') {\n  recommendations.push('Block transaction immediately');\n  recommendations.push('Notify compliance team');\n  recommendations.push('File suspicious activity report (SAR)');\n} else if (decision === 'MANUAL_REVIEW') {\n  recommendations.push('Hold transaction for manual review');\n  recommendations.push('Request additional documentation');\n} else if (decision === 'FLAG') {\n  recommendations.push('Allow transaction but monitor closely');\n  recommendations.push('Update wallet risk profile');\n} else {\n  recommendations.push('Approve transaction');\n}\n\nreturn {\n  json: {\n    ...input,\n    risk_score,\n    risk_level,\n    decision,\n    explanation,\n    triggered_rules,\n    recommendations,\n    evidence: {\n      blacklist_match: blacklist.length > 0,\n      velocity_count: tx_count,\n      amount_flag: input.amount > 5000\n    },\n    processing_time_ms: Date.now() - new Date(input.timestamp).getTime()\n  }\n};"
+      },
+      "id": "calculate-risk",
+      "name": "Calculate Risk Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "aml.transaction_log",
+        "columns": "transaction_id, from_address, to_address, amount, currency, blockchain_network, aml_risk_score, aml_risk_level, aml_decision, aml_explanation, triggered_rules, evidence, transaction_timestamp, processing_time_ms",
+        "additionalFields": {
+          "returnFields": "id,uuid"
+        }
+      },
+      "id": "save-to-worm",
+      "name": "Save to WORM Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  transaction_id: $json.transaction_id,\n  risk_score: $json.risk_score,\n  risk_level: $json.risk_level,\n  decision: $json.decision,\n  explanation: $json.explanation,\n  triggered_rules: $json.triggered_rules,\n  recommendations: $json.recommendations,\n  evidence: $json.evidence,\n  transaction_log_id: $('Save to WORM Log').first().json.id,\n  processing_time_ms: $json.processing_time_ms\n}) }}"
+      },
+      "id": "webhook-response",
+      "name": "Send Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.decision }}",
+              "operation": "equals",
+              "value2": "BLOCK"
+            }
+          ]
+        }
+      },
+      "id": "check-if-block",
+      "name": "Is High Risk?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1050, 500]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_ALERTS_CHAT_ID }}",
+        "text": "🚨 *HIGH RISK TRANSACTION BLOCKED*\\n\\n*Transaction ID:* `{{ $json.transaction_id }}`\\n*Wallet:* `{{ $json.wallet_address }}`\\n*Amount:* {{ $json.amount }} {{ $json.currency }}\\n*Risk Score:* {{ $json.risk_score }}/100\\n\\n*Reason:*\\n{{ $json.explanation.join('\\n') }}",
+        "additionalFields": {
+          "parse_mode": "MarkdownV2"
+        }
+      },
+      "id": "send-telegram-alert",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1250, 500],
+      "credentials": {
+        "telegramApi": {
+          "name": "Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate & Parse Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Parse Input": {
+      "main": [
+        [
+          {
+            "node": "Check Blacklist",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Velocity Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Blacklist": {
+      "main": [
+        [
+          {
+            "node": "Calculate Risk Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Velocity Check": {
+      "main": [
+        [
+          {
+            "node": "Calculate Risk Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Risk Score": {
+      "main": [
+        [
+          {
+            "node": "Save to WORM Log",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Is High Risk?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to WORM Log": {
+      "main": [
+        [
+          {
+            "node": "Send Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is High Risk?": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "AML",
+      "id": "aml-tag"
+    },
+    {
+      "name": "Production",
+      "id": "prod-tag"
+    }
+  ],
+  "meta": {
+    "instanceId": "aml-platform"
+  }
+}

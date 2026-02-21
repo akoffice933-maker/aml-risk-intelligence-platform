@@ -1,0 +1,83 @@
+# ============================================
+# Grafana Dashboard Provisioning
+# AML Risk Intelligence Platform
+# ============================================
+
+apiVersion: 1
+
+providers:
+  # ==========================================
+  # AML Platform Dashboards
+  # ==========================================
+  - name: 'AML Platform'
+    orgId: 1
+    folder: 'AML Platform'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/aml
+      foldersFromFilesStructure: true
+
+  # ==========================================
+  # System Dashboards
+  # ==========================================
+  - name: 'System Monitoring'
+    orgId: 1
+    folder: 'System'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/system
+
+  # ==========================================
+  # Database Dashboards
+  # ==========================================
+  - name: 'Databases'
+    orgId: 1
+    folder: 'Databases'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/databases
+
+  # ==========================================
+  # Application Dashboards
+  # ==========================================
+  - name: 'Applications'
+    orgId: 1
+    folder: 'Applications'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/applications
+
+# ==========================================
+# ПРИМЕЧАНИЕ:
+# ==========================================
+# Сами дашборды нужно создать в формате JSON
+# и поместить в соответствующие директории:
+#
+# /etc/grafana/provisioning/dashboards/aml/
+#   - aml_overview.json
+#   - transaction_analysis.json
+#   - risk_monitoring.json
+#
+# /etc/grafana/provisioning/dashboards/system/
+#   - system_overview.json
+#   - node_exporter.json
+#
+# /etc/grafana/provisioning/dashboards/databases/
+#   - postgresql_overview.json
+#   - redis_overview.json
+#
+# /etc/grafana/provisioning/dashboards/applications/
+#   - n8n_monitoring.json
+#   - traefik_monitoring.json

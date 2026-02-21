@@ -1,0 +1,209 @@
+# ============================================
+# Prometheus Configuration
+# AML Risk Intelligence Platform
+# ============================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+  
+  external_labels:
+    cluster: 'aml-platform'
+    environment: 'production'
+    monitor: 'aml-monitor'
+
+# ============================================
+# Alertmanager Configuration
+# ============================================
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+      timeout: 10s
+      api_version: v2
+
+# ============================================
+# Rule Files
+# ============================================
+rule_files:
+  - '/etc/prometheus/alerts/*.yml'
+
+# ============================================
+# Scrape Configurations
+# ============================================
+scrape_configs:
+  # ==========================================
+  # Prometheus Self-Monitoring
+  # ==========================================
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+        labels:
+          service: 'prometheus'
+          component: 'monitoring'
+
+  # ==========================================
+  # PostgreSQL Metrics
+  # ==========================================
+  - job_name: 'postgres'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+        labels:
+          service: 'postgresql'
+          component: 'database'
+          database: 'aml_platform'
+    
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'aml-postgres'
+
+  # ==========================================
+  # Redis Metrics
+  # ==========================================
+  - job_name: 'redis'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['redis-exporter:9121']
+        labels:
+          service: 'redis'
+          component: 'cache'
+    
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'aml-redis'
+
+  # ==========================================
+  # n8n Metrics
+  # ==========================================
+  - job_name: 'n8n'
+    scrape_interval: 15s
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['n8n:5678']
+        labels:
+          service: 'n8n'
+          component: 'orchestrator'
+    
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'aml-n8n'
+
+  # ==========================================
+  # Traefik Metrics
+  # ==========================================
+  - job_name: 'traefik'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['traefik:8082']
+        labels:
+          service: 'traefik'
+          component: 'proxy'
+    
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'aml-traefik'
+
+  # ==========================================
+  # Node Exporter (System Metrics)
+  # ==========================================
+  - job_name: 'node'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['node-exporter:9100']
+        labels:
+          service: 'system'
+          component: 'node'
+    
+    # Метрики ОС
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'node_(cpu|memory|disk|network|filesystem).*'
+        action: keep
+
+  # ==========================================
+  # Docker Container Metrics (cAdvisor)
+  # ==========================================
+  - job_name: 'cadvisor'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['cadvisor:8080']
+        labels:
+          service: 'docker'
+          component: 'containers'
+    
+    metric_relabel_configs:
+      - source_labels: [container_label_com_docker_compose_service]
+        target_label: service
+      - source_labels: [__name__]
+        regex: 'container_(cpu|memory|network|fs).*'
+        action: keep
+
+  # ==========================================
+  # Alertmanager Metrics
+  # ==========================================
+  - job_name: 'alertmanager'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['alertmanager:9093']
+        labels:
+          service: 'alertmanager'
+          component: 'alerting'
+
+  # ==========================================
+  # Grafana Metrics
+  # ==========================================
+  - job_name: 'grafana'
+    scrape_interval: 30s
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['grafana:3000']
+        labels:
+          service: 'grafana'
+          component: 'visualization'
+
+  # ==========================================
+  # Custom Application Metrics
+  # ==========================================
+  - job_name: 'aml-api'
+    scrape_interval: 15s
+    metrics_path: '/webhook/metrics'
+    static_configs:
+      - targets: ['n8n:5678']
+        labels:
+          service: 'aml-api'
+          component: 'application'
+          api_version: 'v1'
+    
+    # Custom metrics for AML
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aml_(transaction|risk|check).*'
+        action: keep
+
+# ============================================
+# Remote Write (для долгосрочного хранения)
+# ============================================
+# remote_write:
+#   - url: "http://victoriametrics:8428/api/v1/write"
+#     queue_config:
+#       capacity: 10000
+#       max_shards: 20
+#       min_shards: 1
+#       max_samples_per_send: 5000
+#       batch_send_deadline: 5s
+#       min_backoff: 30ms
+#       max_backoff: 100ms
+
+# ============================================
+# Remote Read (опционально)
+# ============================================
+# remote_read:
+#   - url: "http://victoriametrics:8428/api/v1/read"
+#     read_recent: true

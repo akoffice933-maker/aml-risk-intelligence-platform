@@ -1,0 +1,362 @@
+# ============================================
+# Alertmanager Configuration
+# AML Risk Intelligence Platform
+# ============================================
+
+global:
+  resolve_timeout: 5m
+  
+  # SMTP Configuration (для email уведомлений)
+  smtp_from: 'alertmanager@aml-platform.com'
+  smtp_smarthost: 'smtp.gmail.com:587'
+  smtp_auth_username: 'your_email@gmail.com'
+  smtp_auth_password: 'your_app_password'
+  smtp_require_tls: true
+
+# ============================================
+# Templates
+# ============================================
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# ============================================
+# Routing
+# ============================================
+route:
+  # Группировка алертов
+  group_by: ['alertname', 'cluster', 'service']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  
+  # Default receiver
+  receiver: 'telegram-default'
+  
+  # Routes для различных severity
+  routes:
+    # Critical alerts - немедленная доставка
+    - match:
+        severity: critical
+      receiver: 'telegram-critical'
+      group_wait: 10s
+      group_interval: 2m
+      repeat_interval: 30m
+      continue: true
+    
+    # Critical alerts - дублируем в email
+    - match:
+        severity: critical
+      receiver: 'email-critical'
+      group_wait: 10s
+      repeat_interval: 1h
+    
+    # Warning alerts
+    - match:
+        severity: warning
+      receiver: 'telegram-warnings'
+      group_wait: 1m
+      group_interval: 10m
+      repeat_interval: 2h
+    
+    # Info alerts - только в рабочее время
+    - match:
+        severity: info
+      receiver: 'telegram-info'
+      group_wait: 5m
+      repeat_interval: 12h
+      active_time_intervals:
+        - business_hours
+    
+    # Business impact - отдельный канал
+    - match_re:
+        business_impact: 'high|critical'
+      receiver: 'telegram-business'
+      group_wait: 30s
+      repeat_interval: 1h
+      continue: true
+    
+    # Database alerts
+    - match:
+        component: database
+      receiver: 'telegram-database'
+      group_wait: 1m
+      repeat_interval: 2h
+    
+    # AML specific alerts
+    - match:
+        component: aml
+      receiver: 'telegram-aml'
+      group_wait: 30s
+      repeat_interval: 1h
+
+# ============================================
+# Inhibition Rules
+# ============================================
+inhibit_rules:
+  # Если сервис полностью down, не отправляем остальные алерты
+  - source_match:
+      severity: 'critical'
+      alertname: 'ServiceDown'
+    target_match:
+      severity: 'warning'
+    equal: ['service', 'instance']
+  
+  # Если критическая проблема с CPU, игнорируем предупреждения
+  - source_match:
+      severity: 'critical'
+      alertname: 'CriticalCPUUsage'
+    target_match:
+      severity: 'warning'
+      alertname: 'HighCPUUsage'
+    equal: ['instance']
+  
+  # Если критическая проблема с памятью, игнорируем предупреждения
+  - source_match:
+      severity: 'critical'
+      alertname: 'CriticalMemoryUsage'
+    target_match:
+      severity: 'warning'
+      alertname: 'HighMemoryUsage'
+    equal: ['instance']
+
+# ============================================
+# Time Intervals
+# ============================================
+time_intervals:
+  - name: business_hours
+    time_intervals:
+      - times:
+          - start_time: '09:00'
+            end_time: '18:00'
+        weekdays: ['monday:friday']
+        location: 'Europe/Moscow'
+  
+  - name: after_hours
+    time_intervals:
+      - times:
+          - start_time: '18:00'
+            end_time: '09:00'
+        weekdays: ['monday:friday']
+      - weekdays: ['saturday', 'sunday']
+        location: 'Europe/Moscow'
+
+# ============================================
+# Receivers
+# ============================================
+receivers:
+  # ==========================================
+  # Telegram Receivers
+  # ==========================================
+  - name: 'telegram-default'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567890  # Default alerts channel
+        api_url: 'https://api.telegram.org'
+        parse_mode: 'HTML'
+        message: |
+          <b>🔔 {{ .GroupLabels.alertname }}</b>
+          
+          <b>Severity:</b> {{ .CommonLabels.severity }}
+          <b>Service:</b> {{ .CommonLabels.service }}
+          {{ if .CommonLabels.instance }}<b>Instance:</b> {{ .CommonLabels.instance }}{{ end }}
+          
+          <b>Summary:</b> {{ .CommonAnnotations.summary }}
+          <b>Description:</b> {{ .CommonAnnotations.description }}
+          
+          <b>Status:</b> {{ .Status }}
+          <b>Alerts:</b> {{ len .Alerts }}
+          
+          {{ range .Alerts }}
+          • <b>{{ .Labels.alertname }}</b>
+            {{ .Annotations.description }}
+            <i>Started:</i> {{ .StartsAt.Format "15:04:05 02-01-2006" }}
+          {{ end }}
+  
+  - name: 'telegram-critical'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567891  # Critical alerts channel
+        parse_mode: 'HTML'
+        message: |
+          🚨 <b>CRITICAL ALERT</b> 🚨
+          
+          <b>Alert:</b> {{ .GroupLabels.alertname }}
+          <b>Service:</b> {{ .CommonLabels.service }}
+          <b>Instance:</b> {{ .CommonLabels.instance }}
+          
+          ⚠️ <b>{{ .CommonAnnotations.summary }}</b>
+          
+          <b>Details:</b>
+          {{ .CommonAnnotations.description }}
+          
+          {{ if .CommonAnnotations.runbook_url }}<b>Runbook:</b> {{ .CommonAnnotations.runbook_url }}{{ end }}
+          
+          <b>Time:</b> {{ .CommonLabels.StartsAt }}
+  
+  - name: 'telegram-warnings'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567892  # Warnings channel
+        parse_mode: 'HTML'
+        message: |
+          ⚠️ <b>Warning Alert</b>
+          
+          <b>{{ .CommonLabels.alertname }}</b>
+          {{ .CommonAnnotations.summary }}
+          
+          Service: {{ .CommonLabels.service }}
+          {{ .CommonAnnotations.description }}
+  
+  - name: 'telegram-info'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567893  # Info channel
+        parse_mode: 'HTML'
+        message: |
+          ℹ️ {{ .CommonLabels.alertname }}
+          {{ .CommonAnnotations.summary }}
+  
+  - name: 'telegram-business'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567894  # Business channel
+        parse_mode: 'HTML'
+        message: |
+          📊 <b>Business Impact Alert</b>
+          
+          <b>{{ .GroupLabels.alertname }}</b>
+          Impact: {{ .CommonLabels.business_impact }}
+          
+          {{ .CommonAnnotations.summary }}
+          {{ .CommonAnnotations.description }}
+  
+  - name: 'telegram-database'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567895  # Database channel
+        parse_mode: 'HTML'
+        message: |
+          🗄️ <b>Database Alert</b>
+          
+          {{ .CommonLabels.alertname }}
+          {{ .CommonAnnotations.summary }}
+  
+  - name: 'telegram-aml'
+    telegram_configs:
+      - bot_token: 'YOUR_BOT_TOKEN_HERE'
+        chat_id: -1001234567896  # AML specific channel
+        parse_mode: 'HTML'
+        message: |
+          🛡️ <b>AML Platform Alert</b>
+          
+          <b>{{ .GroupLabels.alertname }}</b>
+          {{ .CommonAnnotations.summary }}
+          
+          {{ .CommonAnnotations.description }}
+          
+          <i>This requires immediate attention from AML team</i>
+
+  # ==========================================
+  # Email Receivers
+  # ==========================================
+  - name: 'email-critical'
+    email_configs:
+      - to: 'oncall@aml-platform.com'
+        from: 'alertmanager@aml-platform.com'
+        smarthost: 'smtp.gmail.com:587'
+        auth_username: 'your_email@gmail.com'
+        auth_password: 'your_app_password'
+        require_tls: true
+        
+        headers:
+          subject: '[CRITICAL] {{ .GroupLabels.alertname }} - {{ .GroupLabels.service }}'
+        
+        html: |
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <style>
+              body { font-family: Arial, sans-serif; }
+              .critical { color: #d32f2f; font-weight: bold; }
+              .info { background-color: #f5f5f5; padding: 10px; margin: 10px 0; }
+              table { border-collapse: collapse; width: 100%; }
+              th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+              th { background-color: #f2f2f2; }
+            </style>
+          </head>
+          <body>
+            <h2 class="critical">🚨 CRITICAL ALERT</h2>
+            
+            <div class="info">
+              <p><strong>Alert:</strong> {{ .GroupLabels.alertname }}</p>
+              <p><strong>Service:</strong> {{ .CommonLabels.service }}</p>
+              <p><strong>Severity:</strong> {{ .CommonLabels.severity }}</p>
+              <p><strong>Time:</strong> {{ .CommonLabels.StartsAt }}</p>
+            </div>
+            
+            <h3>Summary</h3>
+            <p>{{ .CommonAnnotations.summary }}</p>
+            
+            <h3>Description</h3>
+            <p>{{ .CommonAnnotations.description }}</p>
+            
+            {{ if .CommonAnnotations.runbook_url }}
+            <h3>Runbook</h3>
+            <p><a href="{{ .CommonAnnotations.runbook_url }}">{{ .CommonAnnotations.runbook_url }}</a></p>
+            {{ end }}
+            
+            <h3>Affected Alerts</h3>
+            <table>
+              <tr>
+                <th>Alert</th>
+                <th>Instance</th>
+                <th>Started</th>
+              </tr>
+              {{ range .Alerts }}
+              <tr>
+                <td>{{ .Labels.alertname }}</td>
+                <td>{{ .Labels.instance }}</td>
+                <td>{{ .StartsAt.Format "15:04:05 02-01-2006" }}</td>
+              </tr>
+              {{ end }}
+            </table>
+          </body>
+          </html>
+
+  # ==========================================
+  # Slack Receiver (опционально)
+  # ==========================================
+  - name: 'slack'
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/YOUR/WEBHOOK/URL'
+        channel: '#aml-alerts'
+        username: 'AML Alertmanager'
+        icon_emoji: ':warning:'
+        title: '{{ .GroupLabels.alertname }}'
+        text: |
+          *Severity:* {{ .CommonLabels.severity }}
+          *Service:* {{ .CommonLabels.service }}
+          {{ .CommonAnnotations.summary }}
+          {{ .CommonAnnotations.description }}
+        color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+
+  # ==========================================
+  # Webhook Receiver (для кастомных интеграций)
+  # ==========================================
+  - name: 'webhook'
+    webhook_configs:
+      - url: 'http://n8n:5678/webhook/alertmanager'
+        send_resolved: true
+        http_config:
+          basic_auth:
+            username: 'alertmanager'
+            password: 'YOUR_PASSWORD_HERE'
+
+  # ==========================================
+  # PagerDuty (опционально)
+  # ==========================================
+  # - name: 'pagerduty'
+  #   pagerduty_configs:
+  #     - service_key: 'YOUR_PAGERDUTY_SERVICE_KEY'
+  #       severity: '{{ .CommonLabels.severity }}'
+  #       description: '{{ .CommonAnnotations.summary }}'

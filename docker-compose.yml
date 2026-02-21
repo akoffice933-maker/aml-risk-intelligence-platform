@@ -1,0 +1,605 @@
+version: '3.9'
+
+# ============================================
+# AML RISK INTELLIGENCE PLATFORM 2026
+# Production-Ready Docker Compose Configuration
+# ============================================
+# Stack: PostgreSQL 17.7 | Redis 7.4 | n8n 2.4 | Traefik 3.6 | Prometheus 3.5 | Grafana 11.7
+# ============================================
+
+networks:
+  aml-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: ${DOCKER_NETWORK_SUBNET:-172.20.0.0/16}
+  
+  monitoring:
+    driver: bridge
+    internal: false
+
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+  n8n-data:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
+  traefik-certs:
+    driver: local
+
+services:
+  # ==========================================
+  # 1. POSTGRESQL 17.7 - Основная база данных
+  # ==========================================
+  postgres:
+    image: postgres:17.2-alpine
+    container_name: aml-postgres
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      POSTGRES_DB: ${DB_NAME:-aml_platform_prod}
+      POSTGRES_USER: ${DB_USER:-aml_admin}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --locale=C"
+      
+      # Performance tuning
+      POSTGRES_MAX_CONNECTIONS: ${POSTGRES_MAX_CONNECTIONS:-200}
+      POSTGRES_SHARED_BUFFERS: ${POSTGRES_SHARED_BUFFERS:-2GB}
+      POSTGRES_EFFECTIVE_CACHE_SIZE: ${POSTGRES_EFFECTIVE_CACHE_SIZE:-6GB}
+      POSTGRES_WORK_MEM: ${POSTGRES_WORK_MEM:-16MB}
+      POSTGRES_MAINTENANCE_WORK_MEM: ${POSTGRES_MAINTENANCE_WORK_MEM:-512MB}
+      
+      # Timezone
+      TZ: ${TIMEZONE:-Europe/Moscow}
+      PGTZ: ${TIMEZONE:-Europe/Moscow}
+    
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./backups:/backups
+      - ./config/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/create-worm-tables.sql:/docker-entrypoint-initdb.d/02-worm.sql:ro
+      - ./logs/postgres:/var/log/postgresql
+    
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    
+    command: >
+      postgres
+      -c config_file=/etc/postgresql/postgresql.conf
+      -c logging_collector=on
+      -c log_destination=stderr
+      -c log_directory=/var/log/postgresql
+      -c log_filename=postgresql-%Y-%m-%d.log
+      -c log_rotation_age=1d
+      -c log_rotation_size=100MB
+    
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-aml_admin} -d ${DB_NAME:-aml_platform_prod}"]
+      interval: ${HEALTH_CHECK_INTERVAL:-30s}
+      timeout: ${HEALTH_CHECK_TIMEOUT:-10s}
+      retries: ${HEALTH_CHECK_RETRIES:-3}
+      start_period: 40s
+    
+    networks:
+      - aml-network
+    
+    labels:
+      - "com.aml.service=database"
+      - "com.aml.backup=daily"
+
+  # ==========================================
+  # 2. REDIS 7.4.2 - Cache & Queue
+  # ==========================================
+  redis:
+    image: redis:7.4-alpine
+    container_name: aml-redis
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      TZ: ${TIMEZONE:-Europe/Moscow}
+    
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory ${REDIS_MAX_MEMORY:-1gb}
+      --maxmemory-policy ${REDIS_MAX_MEMORY_POLICY:-allkeys-lru}
+      --appendonly yes
+      --appendfsync everysec
+      --save 900 1
+      --save 300 10
+      --save 60 10000
+      --loglevel warning
+      --dir /data
+      --logfile /var/log/redis/redis.log
+    
+    volumes:
+      - redis-data:/data
+      - ./logs/redis:/var/log/redis
+    
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: ${HEALTH_CHECK_INTERVAL:-30s}
+      timeout: ${HEALTH_CHECK_TIMEOUT:-10s}
+      retries: ${HEALTH_CHECK_RETRIES:-3}
+    
+    networks:
+      - aml-network
+    
+    labels:
+      - "com.aml.service=cache"
+
+  # ==========================================
+  # 3. n8n 2.4.6 - Workflow Orchestrator
+  # ==========================================
+  n8n:
+    image: n8nio/n8n:2.4.6
+    container_name: aml-n8n
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      # Authentication
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD}
+      
+      # Host & Protocol
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+      N8N_HOST: ${N8N_HOST:-aml.local}
+      N8N_PORT: ${N8N_PORT:-5678}
+      WEBHOOK_URL: ${WEBHOOK_URL:-https://aml.local}
+      
+      # Database Configuration
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_DATABASE: ${DB_NAME:-aml_platform_prod}
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_USER: ${DB_USER:-aml_admin}
+      DB_POSTGRESDB_PASSWORD: ${DB_PASSWORD}
+      DB_POSTGRESDB_SCHEMA: n8n
+      
+      # Queue Mode (for scaling)
+      EXECUTIONS_MODE: queue
+      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_PORT: 6379
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      QUEUE_BULL_REDIS_DB: 2
+      
+      # Performance
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: ${N8N_EXECUTIONS_DATA_PRUNE_MAX_AGE:-168}
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: ${N8N_EXECUTIONS_DATA_PRUNE_MAX_COUNT:-10000}
+      EXECUTIONS_TIMEOUT: 300
+      EXECUTIONS_TIMEOUT_MAX: 3600
+      
+      # Security
+      N8N_ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      N8N_USER_MANAGEMENT_DISABLED: "false"
+      N8N_METRICS: "true"
+      N8N_METRICS_INCLUDE_DEFAULT_METRICS: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "true"
+      
+      # Timezone
+      GENERIC_TIMEZONE: ${TIMEZONE:-Europe/Moscow}
+      TZ: ${TIMEZONE:-Europe/Moscow}
+      
+      # Logging
+      N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+      N8N_LOG_OUTPUT: console,file
+      N8N_LOG_FILE_LOCATION: /home/node/.n8n/logs/
+      N8N_LOG_FILE_COUNT_MAX: 30
+      N8N_LOG_FILE_SIZE_MAX: 100
+      
+      # Webhooks
+      N8N_PAYLOAD_SIZE_MAX: 16
+      WEBHOOK_TUNNEL_URL: ${WEBHOOK_URL:-https://aml.local}
+      
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ./workflows:/home/node/.n8n/workflows
+      - ./logs/n8n:/home/node/.n8n/logs
+    
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+    
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:5678/healthz || exit 1"]
+      interval: ${HEALTH_CHECK_INTERVAL:-30s}
+      timeout: ${HEALTH_CHECK_TIMEOUT:-10s}
+      retries: ${HEALTH_CHECK_RETRIES:-3}
+      start_period: 60s
+    
+    networks:
+      - aml-network
+    
+    labels:
+      - "com.aml.service=orchestrator"
+      - "traefik.enable=true"
+      - "traefik.http.routers.n8n.rule=Host(`${N8N_HOST:-aml.local}`)"
+      - "traefik.http.routers.n8n.entrypoints=websecure"
+      - "traefik.http.routers.n8n.tls=true"
+      - "traefik.http.routers.n8n.tls.certresolver=letsencrypt"
+      - "traefik.http.services.n8n.loadbalancer.server.port=5678"
+      - "traefik.http.routers.n8n.middlewares=n8n-ratelimit,security-headers"
+
+  # ==========================================
+  # 4. TRAEFIK 3.6.7 - Reverse Proxy & SSL
+  # ==========================================
+  traefik:
+    image: traefik:3.2
+    container_name: aml-traefik
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    command:
+      # API & Dashboard
+      - "--api.dashboard=true"
+      - "--api.insecure=false"
+      
+      # Providers
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=aml-network"
+      - "--providers.file.directory=/etc/traefik/dynamic"
+      - "--providers.file.watch=true"
+      
+      # Entrypoints
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      
+      # SSL/TLS
+      - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
+      - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL}"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
+      - "--certificatesresolvers.letsencrypt.acme.keytype=EC384"
+      
+      # Logging
+      - "--log.level=${TRAEFIK_LOG_LEVEL:-INFO}"
+      - "--log.filepath=/var/log/traefik/traefik.log"
+      - "--accesslog=true"
+      - "--accesslog.filepath=/var/log/traefik/access.log"
+      
+      # Metrics
+      - "--metrics.prometheus=true"
+      - "--metrics.prometheus.addEntryPointsLabels=true"
+      - "--metrics.prometheus.addServicesLabels=true"
+      
+      # Security
+      - "--global.sendAnonymousUsage=false"
+    
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"
+    
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      - traefik-certs:/letsencrypt
+      - ./config/traefik:/etc/traefik/dynamic:ro
+      - ./logs/traefik:/var/log/traefik
+    
+    environment:
+      TZ: ${TIMEZONE:-Europe/Moscow}
+    
+    networks:
+      - aml-network
+    
+    labels:
+      - "com.aml.service=proxy"
+      - "traefik.enable=true"
+      - "traefik.http.routers.traefik.rule=Host(`traefik.${DOMAIN:-aml.local}`)"
+      - "traefik.http.routers.traefik.entrypoints=websecure"
+      - "traefik.http.routers.traefik.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.traefik.service=api@internal"
+      - "traefik.http.routers.traefik.middlewares=traefik-auth"
+      
+      # Rate limiting middleware
+      - "traefik.http.middlewares.n8n-ratelimit.ratelimit.average=100"
+      - "traefik.http.middlewares.n8n-ratelimit.ratelimit.burst=200"
+      - "traefik.http.middlewares.n8n-ratelimit.ratelimit.period=1m"
+      
+      # Security headers middleware
+      - "traefik.http.middlewares.security-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.security-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.security-headers.headers.stsPreload=true"
+      - "traefik.http.middlewares.security-headers.headers.forceSTSHeader=true"
+      - "traefik.http.middlewares.security-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.security-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.security-headers.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.security-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
+    
+    profiles:
+      - production
+
+  # ==========================================
+  # 5. PROMETHEUS 3.5.1 - Metrics Collection
+  # ==========================================
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: aml-prometheus
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    user: "nobody"
+    
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}'
+      - '--storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-10GB}'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+      - '--web.enable-lifecycle'
+    
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/prometheus/alerts:/etc/prometheus/alerts:ro
+      - prometheus-data:/prometheus
+      - ./logs/prometheus:/var/log/prometheus
+    
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    
+    environment:
+      TZ: ${TIMEZONE:-Europe/Moscow}
+    
+    networks:
+      - aml-network
+      - monitoring
+    
+    labels:
+      - "com.aml.service=metrics"
+      - "traefik.enable=true"
+      - "traefik.http.routers.prometheus.rule=Host(`prometheus.${DOMAIN:-aml.local}`)"
+      - "traefik.http.routers.prometheus.entrypoints=websecure"
+      - "traefik.http.routers.prometheus.tls.certresolver=letsencrypt"
+      - "traefik.http.services.prometheus.loadbalancer.server.port=9090"
+    
+    profiles:
+      - production
+      - monitoring
+
+  # ==========================================
+  # 6. GRAFANA 11.7.2 - Dashboards
+  # ==========================================
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: aml-grafana
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      # Admin Configuration
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY}
+      
+      # Server Configuration
+      GF_SERVER_DOMAIN: ${GRAFANA_DOMAIN:-grafana.aml.local}
+      GF_SERVER_ROOT_URL: https://${GRAFANA_DOMAIN:-grafana.aml.local}
+      GF_SERVER_PROTOCOL: http
+      GF_SERVER_HTTP_PORT: 3000
+      
+      # Database
+      GF_DATABASE_TYPE: postgres
+      GF_DATABASE_HOST: postgres:5432
+      GF_DATABASE_NAME: ${DB_NAME:-aml_platform_prod}
+      GF_DATABASE_USER: ${DB_USER:-aml_admin}
+      GF_DATABASE_PASSWORD: ${DB_PASSWORD}
+      GF_DATABASE_SSL_MODE: disable
+      
+      # Auth
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      
+      # Plugins
+      GF_INSTALL_PLUGINS: "grafana-clock-panel,grafana-simple-json-datasource,grafana-piechart-panel"
+      
+      # Timezone
+      TZ: ${TIMEZONE:-Europe/Moscow}
+      
+      # Logging
+      GF_LOG_MODE: console file
+      GF_LOG_LEVEL: info
+      
+      # Alerting
+      GF_ALERTING_ENABLED: "true"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+    
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./config/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./logs/grafana:/var/log/grafana
+    
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    
+    depends_on:
+      - postgres
+      - prometheus
+    
+    networks:
+      - aml-network
+      - monitoring
+    
+    labels:
+      - "com.aml.service=visualization"
+      - "traefik.enable=true"
+      - "traefik.http.routers.grafana.rule=Host(`${GRAFANA_DOMAIN:-grafana.aml.local}`)"
+      - "traefik.http.routers.grafana.entrypoints=websecure"
+      - "traefik.http.routers.grafana.tls.certresolver=letsencrypt"
+      - "traefik.http.services.grafana.loadbalancer.server.port=3000"
+      - "traefik.http.routers.grafana.middlewares=security-headers"
+    
+    profiles:
+      - production
+      - monitoring
+
+  # ==========================================
+  # 7. ALERTMANAGER 0.27.0 - Alert Management
+  # ==========================================
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: aml-alertmanager
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+      - '--web.external-url=http://alertmanager.${DOMAIN:-aml.local}'
+    
+    volumes:
+      - ./config/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./data/alertmanager:/alertmanager
+      - ./logs/alertmanager:/var/log/alertmanager
+    
+    ports:
+      - "${ALERTMANAGER_PORT:-9093}:9093"
+    
+    environment:
+      TZ: ${TIMEZONE:-Europe/Moscow}
+    
+    networks:
+      - monitoring
+    
+    labels:
+      - "com.aml.service=alerting"
+      - "traefik.enable=true"
+      - "traefik.http.routers.alertmanager.rule=Host(`alertmanager.${DOMAIN:-aml.local}`)"
+      - "traefik.http.routers.alertmanager.entrypoints=websecure"
+      - "traefik.http.routers.alertmanager.tls.certresolver=letsencrypt"
+      - "traefik.http.services.alertmanager.loadbalancer.server.port=9093"
+    
+    profiles:
+      - production
+      - monitoring
+
+  # ==========================================
+  # 8. POSTGRES EXPORTER - Database Metrics
+  # ==========================================
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: aml-postgres-exporter
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${DB_USER:-aml_admin}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-aml_platform_prod}?sslmode=disable"
+      PG_EXPORTER_EXTEND_QUERY_PATH: "/etc/postgres_exporter/queries.yaml"
+    
+    volumes:
+      - ./config/prometheus/postgres_exporter_queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    
+    ports:
+      - "9187:9187"
+    
+    depends_on:
+      - postgres
+    
+    networks:
+      - monitoring
+    
+    profiles:
+      - production
+      - monitoring
+
+  # ==========================================
+  # 9. REDIS EXPORTER - Cache Metrics
+  # ==========================================
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.68.0
+    container_name: aml-redis-exporter
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      REDIS_ADDR: "redis:6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    
+    ports:
+      - "9121:9121"
+    
+    depends_on:
+      - redis
+    
+    networks:
+      - monitoring
+    
+    profiles:
+      - production
+      - monitoring
+
+  # ==========================================
+  # OPTIONAL SERVICES (Development/Monitoring)
+  # ==========================================
+
+  # pgAdmin - PostgreSQL Management UI
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: aml-pgadmin
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@aml.local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_LISTEN_PORT: 80
+    
+    volumes:
+      - ./data/pgadmin:/var/lib/pgadmin
+      - ./config/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    
+    depends_on:
+      - postgres
+    
+    networks:
+      - aml-network
+    
+    profiles:
+      - development
+      - monitoring
+
+  # Redis Commander - Redis Management UI
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: aml-redis-commander
+    restart: ${RESTART_POLICY:-unless-stopped}
+    
+    environment:
+      REDIS_HOSTS: "local:redis:6379:0:${REDIS_PASSWORD}"
+      HTTP_USER: ${RC_USER:-admin}
+      HTTP_PASSWORD: ${RC_PASSWORD}
+    
+    ports:
+      - "${RC_PORT:-8081}:8081"
+    
+    depends_on:
+      - redis
+    
+    networks:
+      - aml-network
+    
+    profiles:
+      - development
+      - monitoring

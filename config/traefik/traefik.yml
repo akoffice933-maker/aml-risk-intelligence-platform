@@ -1,0 +1,155 @@
+# ============================================
+# Traefik 3.x Static Configuration
+# AML Risk Intelligence Platform
+# ============================================
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+# ============================================
+# API and Dashboard
+# ============================================
+api:
+  dashboard: true
+  insecure: false  # Dashboard через HTTPS
+
+# ============================================
+# Entry Points
+# ============================================
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+    
+    # Rate limiting for HTTP
+    transport:
+      respondingTimeouts:
+        readTimeout: 30s
+        writeTimeout: 30s
+        idleTimeout: 180s
+
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+        domains:
+          - main: "aml.yourdomain.com"
+            sans:
+              - "*.aml.yourdomain.com"
+      
+      middlewares:
+        - security-headers@file
+        - rate-limit@file
+    
+    transport:
+      respondingTimeouts:
+        readTimeout: 60s
+        writeTimeout: 60s
+        idleTimeout: 300s
+
+  # Metrics endpoint
+  metrics:
+    address: ":8082"
+
+# ============================================
+# Providers
+# ============================================
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+    network: aml-network
+    watch: true
+  
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
+
+# ============================================
+# Certificate Resolvers
+# ============================================
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: admin@yourdomain.com
+      storage: /letsencrypt/acme.json
+      keyType: EC384  # Более безопасный тип ключа
+      
+      # HTTP Challenge (для стандартных доменов)
+      httpChallenge:
+        entryPoint: web
+      
+      # TLS Challenge (альтернатива)
+      # tlsChallenge: {}
+      
+      # DNS Challenge (для wildcard сертификатов)
+      # dnsChallenge:
+      #   provider: cloudflare
+      #   delayBeforeCheck: 30
+
+# ============================================
+# Logging
+# ============================================
+log:
+  level: INFO
+  filePath: /var/log/traefik/traefik.log
+  format: json
+
+accessLog:
+  filePath: /var/log/traefik/access.log
+  format: json
+  bufferingSize: 100
+  
+  filters:
+    statusCodes:
+      - "400-599"
+    retryAttempts: true
+    minDuration: "100ms"
+  
+  fields:
+    defaultMode: keep
+    names:
+      ClientUsername: drop
+    headers:
+      defaultMode: keep
+      names:
+        User-Agent: keep
+        Authorization: drop
+        Content-Type: keep
+
+# ============================================
+# Metrics
+# ============================================
+metrics:
+  prometheus:
+    addEntryPointsLabels: true
+    addRoutersLabels: true
+    addServicesLabels: true
+    entryPoint: metrics
+    buckets:
+      - 0.1
+      - 0.3
+      - 1.0
+      - 3.0
+      - 10.0
+
+# ============================================
+# Tracing (опционально)
+# ============================================
+# tracing:
+#   jaeger:
+#     samplingServerURL: http://jaeger:5778/sampling
+#     localAgentHostPort: jaeger:6831
+
+# ============================================
+# Experimental Features
+# ============================================
+experimental:
+  plugins: {}

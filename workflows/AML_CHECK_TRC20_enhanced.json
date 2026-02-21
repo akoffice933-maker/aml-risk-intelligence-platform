@@ -1,0 +1,212 @@
+{
+  "name": "AML Transaction Check (TRC-20 Enhanced)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aml-check",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "position": [240, 300],
+      "webhookId": "aml-check-trc20"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// ВАЛИДАЦИЯ ВХОДНЫХ ДАННЫХ\n// ============================================\n\nconst input = $input.item.json;\n\n// Обязательные поля\nconst required = ['transaction_id', 'wallet_address', 'amount', 'currency'];\nconst missing = required.filter(field => !input[field]);\n\nif (missing.length > 0) {\n  throw new Error(`Missing required fields: ${missing.join(', ')}`);\n}\n\n// Валидация типов\nif (typeof input.amount !== 'number' || input.amount <= 0) {\n  throw new Error('Amount must be positive number');\n}\n\n// Определение сети\nconst network = input.network || 'ethereum';\nconst currency = input.currency.toUpperCase();\n\n// Tron адреса начинаются с 'T'\nif (network === 'TRC-20' && !input.wallet_address.startsWith('T')) {\n  throw new Error('Invalid Tron address format');\n}\n\nreturn {\n  json: {\n    ...input,\n    network: network,\n    currency: currency,\n    validated_at: new Date().toISOString(),\n    is_trc20: network === 'TRC-20' && currency === 'USDT'\n  }\n};"
+      },
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// ДЕТЕКЦИЯ СЕТИ И ПРИОРИТЕТОВ\n// ============================================\n\nconst input = $input.item.json;\n\n// TRC-20 Enhanced Mode\nif (input.is_trc20) {\n  return {\n    json: {\n      ...input,\n      priority_level: 'HIGH',\n      enhanced_checks: true,\n      velocity_multiplier: 1.5,  // строже для TRC-20\n      amount_threshold_low: 3000,  // $3k вместо $5k\n      amount_threshold_high: 5000,  // $5k вместо $10k\n      velocity_hour_limit: 20,     // 20 вместо 50\n      velocity_day_limit: 100,     // 100 вместо 200\n      check_mode: 'TRC20_ENHANCED'\n    }\n  };\n}\n\n// Обычный режим\nreturn {\n  json: {\n    ...input,\n    priority_level: 'NORMAL',\n    enhanced_checks: false,\n    velocity_multiplier: 1.0,\n    amount_threshold_low: 5000,\n    amount_threshold_high: 10000,\n    velocity_hour_limit: 50,\n    velocity_day_limit: 200,\n    check_mode: 'STANDARD'\n  }\n};"
+      },
+      "name": "Network Detection",
+      "type": "n8n-nodes-base.code",
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- BLACKLIST CHECK (Priority 1)\nSELECT \n  address,\n  source,\n  category,\n  severity,\n  reason,\n  100 as risk_score  -- Мгновенный блок\nFROM aml.blacklist\nWHERE address = '{{ $json.wallet_address }}'\n  AND is_active = TRUE\n  AND (network IS NULL OR network = '{{ $json.network }}')\nORDER BY severity DESC\nLIMIT 1;"
+      },
+      "name": "Check Blacklist (P1)",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [900, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- VELOCITY CHECK (Priority 2)\nWITH recent_transactions AS (\n  SELECT \n    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') as tx_last_hour,\n    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') as tx_last_24h,\n    SUM(amount) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') as volume_24h,\n    COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours' AND amount < 500) as small_tx_count\n  FROM aml.transaction_log\n  WHERE from_address = '{{ $json.wallet_address }}'\n    AND network = '{{ $json.network }}'\n)\nSELECT \n  *,\n  CASE \n    WHEN tx_last_hour > {{ $json.velocity_hour_limit }} THEN 60\n    WHEN tx_last_24h > {{ $json.velocity_day_limit }} THEN 55\n    WHEN small_tx_count > 20 THEN 35  -- Smurfing\n    WHEN volume_24h > 50000 THEN 35\n    ELSE 0\n  END as velocity_risk_score\nFROM recent_transactions;"
+      },
+      "name": "Velocity Check (P2)",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- WALLET PROFILE CHECK\nSELECT \n  address,\n  first_seen_at,\n  EXTRACT(DAY FROM NOW() - first_seen_at) as wallet_age_days,\n  total_transactions,\n  total_volume,\n  is_whitelisted,\n  risk_score as existing_risk_score,\n  labels\nFROM aml.wallets\nWHERE address = '{{ $json.wallet_address }}'\n  AND network = '{{ $json.network }}';"
+      },
+      "name": "Wallet Profile",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [900, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// РАСЧЕТ RISK SCORE С ПРИОРИТЕТАМИ TRC-20\n// ============================================\n\nconst input = $input.item.json;\nconst blacklist = $('Check Blacklist (P1)').all()[0].json;\nconst velocity = $('Velocity Check (P2)').all()[0].json;\nconst wallet = $('Wallet Profile').all()[0].json;\n\nlet risk_score = 0;\nconst explanation = [];\nconst triggered_rules = [];\nconst evidence = {};\n\n// ============================================\n// PRIORITY 1: CRITICAL CHECKS (AUTO BLOCK)\n// ============================================\n\n// P1.1: OFAC/Blacklist\nif (blacklist && blacklist.address) {\n  risk_score = 100;\n  explanation.push(`⛔ BLACKLIST: ${blacklist.source} - ${blacklist.reason}`);\n  triggered_rules.push('BLACKLIST_MATCH');\n  evidence.blacklist_match = true;\n  evidence.blacklist_source = blacklist.source;\n  \n  return {\n    json: {\n      ...input,\n      risk_score: 100,\n      risk_level: 'CRITICAL',\n      decision: 'BLOCK',\n      explanation: explanation,\n      triggered_rules: triggered_rules,\n      evidence: evidence,\n      processing_time_ms: new Date() - new Date(input.validated_at)\n    }\n  };\n}\n\n// P1.2: Whitelisted (bypass)\nif (wallet && wallet.is_whitelisted) {\n  return {\n    json: {\n      ...input,\n      risk_score: 0,\n      risk_level: 'VERY_LOW',\n      decision: 'APPROVE',\n      explanation: ['✅ Whitelisted wallet'],\n      triggered_rules: ['WHITELIST'],\n      evidence: { whitelisted: true },\n      processing_time_ms: new Date() - new Date(input.validated_at)\n    }\n  };\n}\n\n// ============================================\n// PRIORITY 2: HIGH RISK (TRC-20 ENHANCED)\n// ============================================\n\nif (input.is_trc20) {\n  \n  // P2.5: Extreme Velocity\n  if (velocity.tx_last_hour > input.velocity_hour_limit) {\n    risk_score += 60;\n    explanation.push(`🚨 EXTREME VELOCITY: ${velocity.tx_last_hour} tx/hour (limit: ${input.velocity_hour_limit})`);\n    triggered_rules.push('TRC20_VELOCITY_EXTREME');\n  }\n  \n  if (velocity.tx_last_24h > input.velocity_day_limit) {\n    risk_score += 55;\n    explanation.push(`🚨 DAILY VELOCITY ABUSE: ${velocity.tx_last_24h} tx/day (limit: ${input.velocity_day_limit})`);\n    triggered_rules.push('TRC20_VELOCITY_DAILY');\n  }\n  \n  // P2.6: Round Amount Pattern (подозрительно для TRC-20)\n  if (input.amount >= 5000 && input.amount % 1000 === 0) {\n    risk_score += 50;\n    explanation.push(`⚠️ SUSPICIOUS ROUND AMOUNT: $${input.amount.toLocaleString()}`);\n    triggered_rules.push('TRC20_ROUND_AMOUNT');\n    evidence.round_amount = true;\n  }\n  \n  // P2.7: New Wallet + High Amount\n  const walletAge = wallet ? wallet.wallet_age_days : 0;\n  if (walletAge < 7 && input.amount > input.amount_threshold_low) {\n    risk_score += 55;\n    explanation.push(`⚠️ NEW WALLET + HIGH AMOUNT: ${walletAge} days old, $${input.amount}`);\n    triggered_rules.push('TRC20_NEW_WALLET_HIGH_AMOUNT');\n    evidence.new_wallet_high_amount = true;\n  }\n  \n  // P2.13: Smurfing Pattern\n  if (velocity.small_tx_count > 20) {\n    risk_score += 35;\n    explanation.push(`🔍 SMURFING PATTERN: ${velocity.small_tx_count} small transactions <$500`);\n    triggered_rules.push('TRC20_SMURFING');\n    evidence.smurfing = true;\n  }\n}\n\n// ============================================\n// PRIORITY 3: MEDIUM RISK (MONITORING)\n// ============================================\n\n// P3.11: High Volume\nif (velocity.volume_24h > 50000) {\n  risk_score += 35;\n  explanation.push(`📊 HIGH DAILY VOLUME: $${velocity.volume_24h.toLocaleString()}`);\n  triggered_rules.push('HIGH_VOLUME_24H');\n  evidence.high_volume = velocity.volume_24h;\n}\n\n// P3.15: Fresh Wallet (informational)\nif (wallet && wallet.wallet_age_days < 7) {\n  risk_score += 20;\n  explanation.push(`ℹ️ FRESH WALLET: ${wallet.wallet_age_days} days old`);\n  triggered_rules.push('FRESH_WALLET');\n  evidence.wallet_age = wallet.wallet_age_days;\n}\n\n// ============================================\n// PRIORITY 4: STANDARD CHECKS\n// ============================================\n\n// Amount thresholds\nif (input.amount > input.amount_threshold_high) {\n  risk_score += 30;\n  explanation.push(`💰 HIGH AMOUNT: $${input.amount.toLocaleString()}`);\n  triggered_rules.push('HIGH_AMOUNT');\n}\n\n// Velocity (standard)\nif (!input.is_trc20 && velocity.tx_last_hour > 50) {\n  risk_score += 40;\n  explanation.push(`⚠️ High velocity: ${velocity.tx_last_hour} tx/hour`);\n  triggered_rules.push('VELOCITY_HIGH');\n}\n\n// ============================================\n// DECISION MATRIX\n// ============================================\n\nlet decision;\nlet risk_level;\n\nif (risk_score >= 80) {\n  decision = 'BLOCK';\n  risk_level = 'CRITICAL';\n} else if (risk_score >= 60) {\n  decision = 'MANUAL_REVIEW';\n  risk_level = 'HIGH';\n} else if (risk_score >= 30) {\n  decision = 'FLAG';\n  risk_level = 'MEDIUM';\n} else if (risk_score >= 15) {\n  decision = 'APPROVE';\n  risk_level = 'LOW';\n} else {\n  decision = 'APPROVE';\n  risk_level = 'VERY_LOW';\n}\n\n// Добавить общую информацию\nif (explanation.length === 0) {\n  explanation.push(`✅ No risk factors detected`);\n}\n\nexplanation.unshift(`Risk Score: ${risk_score}/100`);\nexplanation.unshift(`Risk Level: ${risk_level}`);\n\nif (input.is_trc20) {\n  explanation.unshift(`🔍 TRC-20 Enhanced Checks Applied`);\n}\n\n// Рекомендации\nconst recommendations = [];\nif (decision === 'BLOCK') {\n  recommendations.push('Reject transaction immediately');\n  recommendations.push('Add to internal blacklist');\n  recommendations.push('Report to authorities if applicable');\n} else if (decision === 'MANUAL_REVIEW') {\n  recommendations.push('Hold transaction for manual review');\n  recommendations.push('Request additional KYC documents');\n  recommendations.push('Contact user for verification');\n} else if (decision === 'FLAG') {\n  recommendations.push('Monitor for suspicious activity');\n  recommendations.push('Track subsequent transactions');\n} else {\n  recommendations.push('Approve transaction');\n}\n\nreturn {\n  json: {\n    ...input,\n    risk_score: risk_score,\n    risk_level: risk_level,\n    decision: decision,\n    explanation: explanation,\n    triggered_rules: triggered_rules,\n    recommendations: recommendations,\n    evidence: evidence,\n    wallet_info: wallet || null,\n    velocity_stats: velocity || null,\n    processing_time_ms: new Date() - new Date(input.validated_at)\n  }\n};"
+      },
+      "name": "Calculate Risk Score",
+      "type": "n8n-nodes-base.code",
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "aml",
+        "table": "transaction_log",
+        "columns": "transaction_id,from_address,amount,currency,network,aml_risk_score,aml_risk_level,aml_decision,aml_triggered_rules,aml_explanation,processing_time_ms,record_hash",
+        "additionalFields": {}
+      },
+      "name": "Save to WORM Log",
+      "type": "n8n-nodes-base.postgres",
+      "credentials": {
+        "postgres": {
+          "id": "1",
+          "name": "PostgreSQL-AML"
+        }
+      },
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}"
+      },
+      "name": "Send Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [1560, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.risk_level }}",
+              "operation": "equals",
+              "value2": "CRITICAL"
+            },
+            {
+              "value1": "={{ $json.risk_level }}",
+              "operation": "equals",
+              "value2": "HIGH"
+            }
+          ]
+        },
+        "combineOperation": "any"
+      },
+      "name": "Is High Risk?",
+      "type": "n8n-nodes-base.if",
+      "position": [1340, 600]
+    },
+    {
+      "parameters": {
+        "authentication": "generic",
+        "genericAuthType": "httpHeaderAuth",
+        "url": "https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "options": {},
+        "bodyParametersJson": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_ALERTS_CHAT_ID }}\",\n  \"text\": \"🚨 *AML HIGH RISK ALERT*\\n\\n*Transaction:* `{{ $json.transaction_id }}`\\n*Network:* {{ $json.network }}\\n*Amount:* ${{ $json.amount }}\\n*Risk Score:* {{ $json.risk_score }}/100\\n*Decision:* {{ $json.decision }}\\n\\n*Triggered Rules:*\\n{{ $json.triggered_rules.join('\\\\n- ') }}\\n\\n*Explanation:*\\n{{ $json.explanation.slice(0,5).join('\\\\n') }}\",\n  \"parse_mode\": \"Markdown\"\n}"
+      },
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "2",
+          "name": "Telegram Bot"
+        }
+      },
+      "position": [1560, 700]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Validate Input", "type": "main", "index": 0 }]]
+    },
+    "Validate Input": {
+      "main": [[{ "node": "Network Detection", "type": "main", "index": 0 }]]
+    },
+    "Network Detection": {
+      "main": [
+        [
+          { "node": "Check Blacklist (P1)", "type": "main", "index": 0 },
+          { "node": "Velocity Check (P2)", "type": "main", "index": 0 },
+          { "node": "Wallet Profile", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Check Blacklist (P1)": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Velocity Check (P2)": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Wallet Profile": {
+      "main": [[{ "node": "Calculate Risk Score", "type": "main", "index": 0 }]]
+    },
+    "Calculate Risk Score": {
+      "main": [
+        [
+          { "node": "Save to WORM Log", "type": "main", "index": 0 },
+          { "node": "Is High Risk?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Save to WORM Log": {
+      "main": [[{ "node": "Send Response", "type": "main", "index": 0 }]]
+    },
+    "Is High Risk?": {
+      "main": [
+        [{ "node": "Send Telegram Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  },
+  "settings": {},
+  "staticData": null,
+  "tags": [
+    {
+      "createdAt": "2026-01-24T12:00:00.000Z",
+      "updatedAt": "2026-01-24T12:00:00.000Z",
+      "id": "1",
+      "name": "AML"
+    },
+    {
+      "createdAt": "2026-01-24T12:00:00.000Z",
+      "updatedAt": "2026-01-24T12:00:00.000Z",
+      "id": "2",
+      "name": "TRC-20"
+    }
+  ]
+}

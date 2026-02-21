@@ -1,0 +1,293 @@
+{
+  "name": "Update Blacklists",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Every Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://www.treasury.gov/ofac/downloads/sdn.csv",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "fetch-ofac-sdn",
+      "name": "Fetch OFAC SDN List",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [450, 200]
+    },
+    {
+      "parameters": {
+        "url": "https://api.chainabuse.com/v1/scams?limit=1000",
+        "authentication": "headerAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "fetch-chainabuse",
+      "name": "Fetch ChainAbuse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [450, 400],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "ChainAbuse API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Парсинг OFAC SDN CSV\nconst csvData = $input.item.json;\nconst lines = csvData.split('\\n');\nconst results = [];\n\nfor (let i = 1; i < lines.length; i++) {\n  const line = lines[i].trim();\n  if (!line) continue;\n  \n  const parts = line.split(',');\n  if (parts.length < 5) continue;\n  \n  // Ищем crypto адреса в поле \"Remarks\"\n  const remarks = parts[parts.length - 1];\n  const addressMatch = remarks.match(/0x[a-fA-F0-9]{40}/);\n  \n  if (addressMatch) {\n    results.push({\n      address: addressMatch[0].toLowerCase(),\n      network: 'ethereum',\n      source: 'OFAC_SDN',\n      list_name: 'SDN List',\n      category: 'sanctions',\n      severity: 'CRITICAL',\n      reason: `OFAC Sanctioned Entity: ${parts[1]}`,\n      description: remarks,\n      listed_at: new Date().toISOString()\n    });\n  }\n}\n\nreturn results.map(item => ({ json: item }));"
+      },
+      "id": "parse-ofac",
+      "name": "Parse OFAC Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 200]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Парсинг ChainAbuse JSON\nconst data = $input.item.json;\nconst scams = data.scams || [];\n\nconst results = scams.map(scam => ({\n  address: scam.address.toLowerCase(),\n  network: scam.network || 'ethereum',\n  source: 'CHAINABUSE',\n  source_id: scam.id,\n  list_name: 'ChainAbuse Scams',\n  category: scam.category || 'scam',\n  risk_type: scam.type || 'fraud',\n  severity: 'HIGH',\n  reason: scam.name || 'Reported scam address',\n  description: scam.description || '',\n  evidence: {\n    reports_count: scam.reports_count || 0,\n    first_reported: scam.first_reported,\n    tags: scam.tags || []\n  },\n  listed_at: new Date().toISOString()\n}));\n\nreturn results.map(item => ({ json: item }));"
+      },
+      "id": "parse-chainabuse",
+      "name": "Parse ChainAbuse Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 400]
+    },
+    {
+      "parameters": {},
+      "id": "merge-lists",
+      "name": "Merge All Lists",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2.1,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO aml.blacklist (address, network, source, source_id, list_name, category, risk_type, severity, reason, description, evidence)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\nON CONFLICT (address, network, source) \nDO UPDATE SET \n  updated_at = CURRENT_TIMESTAMP,\n  description = EXCLUDED.description,\n  is_active = TRUE",
+        "additionalFields": {}
+      },
+      "id": "upsert-blacklist",
+      "name": "Upsert to Blacklist",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE aml.blacklist SET is_active = FALSE WHERE updated_at < NOW() - INTERVAL '7 days'"
+      },
+      "id": "deactivate-old",
+      "name": "Deactivate Old Entries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1250, 300],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT \n  source,\n  COUNT(*) as total,\n  COUNT(*) FILTER (WHERE is_active = TRUE) as active,\n  MAX(updated_at) as last_update\nFROM aml.blacklist\nGROUP BY source"
+      },
+      "id": "get-stats",
+      "name": "Get Update Statistics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1450, 300],
+      "credentials": {
+        "postgres": {
+          "name": "PostgreSQL-AML"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const stats = $input.all().map(item => item.json);\n\nlet message = '📋 *Blacklist Update Complete*\\n\\n';\n\nstats.forEach(stat => {\n  message += `*${stat.source}:*\\n`;\n  message += `  Total: ${stat.total}\\n`;\n  message += `  Active: ${stat.active}\\n`;\n  message += `  Updated: ${new Date(stat.last_update).toLocaleString()}\\n\\n`;\n});\n\nmessage += `✅ Update completed successfully at ${new Date().toLocaleString()}`;\n\nreturn [{ json: { message } }];"
+      },
+      "id": "format-message",
+      "name": "Format Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_ALERTS_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "send-notification",
+      "name": "Send Telegram Notification",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1850, 300],
+      "credentials": {
+        "telegramApi": {
+          "name": "Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Every Hour": {
+      "main": [
+        [
+          {
+            "node": "Fetch OFAC SDN List",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch ChainAbuse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch OFAC SDN List": {
+      "main": [
+        [
+          {
+            "node": "Parse OFAC Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch ChainAbuse": {
+      "main": [
+        [
+          {
+            "node": "Parse ChainAbuse Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OFAC Data": {
+      "main": [
+        [
+          {
+            "node": "Merge All Lists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse ChainAbuse Data": {
+      "main": [
+        [
+          {
+            "node": "Merge All Lists",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge All Lists": {
+      "main": [
+        [
+          {
+            "node": "Upsert to Blacklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert to Blacklist": {
+      "main": [
+        [
+          {
+            "node": "Deactivate Old Entries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deactivate Old Entries": {
+      "main": [
+        [
+          {
+            "node": "Get Update Statistics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Update Statistics": {
+      "main": [
+        [
+          {
+            "node": "Format Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Report": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "AML",
+      "id": "aml-tag"
+    },
+    {
+      "name": "Maintenance",
+      "id": "maintenance-tag"
+    }
+  ]
+}

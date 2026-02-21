@@ -1,0 +1,139 @@
+# ============================================
+# Grafana Datasources Configuration
+# AML Risk Intelligence Platform
+# ============================================
+
+apiVersion: 1
+
+datasources:
+  # ==========================================
+  # Prometheus
+  # ==========================================
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+      queryTimeout: 60s
+      
+      # Custom query parameters
+      customQueryParameters: ''
+      
+      # Caching
+      cacheLevel: 'High'
+      
+      # Exemplars
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: jaeger
+    
+    # ==========================================
+    # PostgreSQL - AML Database
+    # ==========================================
+  - name: PostgreSQL-AML
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    database: aml_platform_prod
+    user: aml_admin
+    secureJsonData:
+      password: ${DB_PASSWORD}
+    
+    jsonData:
+      sslmode: 'disable'
+      maxOpenConns: 10
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+      postgresVersion: 1700  # PostgreSQL 17.x
+      timescaledb: false
+    
+    editable: true
+
+  # ==========================================
+  # PostgreSQL - n8n Database
+  # ==========================================
+  - name: PostgreSQL-n8n
+    type: postgres
+    access: proxy
+    url: postgres:5432
+    database: aml_platform_prod
+    user: aml_admin
+    secureJsonData:
+      password: ${DB_PASSWORD}
+    
+    jsonData:
+      sslmode: 'disable'
+      postgresVersion: 1700
+      schema: 'n8n'
+    
+    editable: true
+
+  # ==========================================
+  # Loki (для логов, если установлен)
+  # ==========================================
+  # - name: Loki
+  #   type: loki
+  #   access: proxy
+  #   url: http://loki:3100
+  #   editable: true
+  #   
+  #   jsonData:
+  #     maxLines: 1000
+  #     derivedFields:
+  #       - datasourceUid: jaeger
+  #         matcherRegex: "traceID=(\\w+)"
+  #         name: TraceID
+  #         url: "$${__value.raw}"
+
+  # ==========================================
+  # Jaeger (для tracing, если установлен)
+  # ==========================================
+  # - name: Jaeger
+  #   type: jaeger
+  #   access: proxy
+  #   url: http://jaeger:16686
+  #   editable: true
+
+  # ==========================================
+  # Alertmanager
+  # ==========================================
+  - name: Alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: true
+    
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false
+
+  # ==========================================
+  # Redis (если используется redis datasource plugin)
+  # ==========================================
+  # - name: Redis
+  #   type: redis-datasource
+  #   access: proxy
+  #   url: redis:6379
+  #   editable: true
+  #   
+  #   secureJsonData:
+  #     password: ${REDIS_PASSWORD}
+  #   
+  #   jsonData:
+  #     client: standalone
+  #     poolSize: 10
+  #     timeout: 5
+  #     pingInterval: 30
+  #     pipelineWindow: 0
+
+# ==========================================
+# Delete Datasources (опционально)
+# ==========================================
+deleteDatasources:
+  - name: TestData
+    orgId: 1
